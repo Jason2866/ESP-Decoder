@@ -1,6 +1,9 @@
 import { SerialPort } from 'serialport';
 import * as vscode from 'vscode';
 
+/** How long EN is held low during a hard reset (see hardReset()). */
+const RESET_PULSE_MS = 500;
+
 export interface SerialPortInfo {
   path: string;
   manufacturer?: string;
@@ -652,8 +655,13 @@ export class SerialPortManager extends vscode.Disposable {
    * (https://github.com/espressif/esptool/blob/af0787da2cccaf68080d8032cfaf4ce918c3037d/esptool/reset.py)
    * and is invoked by `esptool reset_chip("hard-reset")`:
    *   RTS = True  → EN low  (chip held in reset)
-   *   sleep 100 ms
+   *   sleep RESET_PULSE_MS (500 ms)
    *   RTS = False → EN high (chip released, boots normally)
+   *
+   * esptool uses 100 ms, but boards with a larger RC delay on EN (e.g. the
+   * ESP32-P4-Function-EV-Board) need >200 ms of EN low before the chip
+   * actually resets. Tested live on an ESP32-P4 EV-Board via CP2102N:
+   * 100/200 ms → no reset, 250 ms and above → reliable reset.
    *
    * DTR is explicitly held LOW (false) the whole time so the two-transistor
    * auto-reset circuit only pulls EN — pulling DTR high (the node-serialport
@@ -679,7 +687,7 @@ export class SerialPortManager extends vscode.Disposable {
       });
     this.log.appendLine('[ESP Decoder] hard-reset: RTS=1 DTR=0 (EN low, IO0 high)');
     await setSignals(false, true);
-    await new Promise<void>((r) => setTimeout(r, 100));
+    await new Promise<void>((r) => setTimeout(r, RESET_PULSE_MS));
     this.log.appendLine('[ESP Decoder] hard-reset: RTS=0 DTR=0 (EN high, IO0 high)');
     await setSignals(false, false);
   }

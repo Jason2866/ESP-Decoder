@@ -146,7 +146,7 @@ npm run package   # Creates .vsix file
 ## Installing
 
 ```bash
-code --install-extension esp-decoder-0.40.0.vsix
+code --install-extension esp-decoder-0.40.1.vsix
 ```
 
 Or install from the Extensions sidebar: "Install from VSIX..."

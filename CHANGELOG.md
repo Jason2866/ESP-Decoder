@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.40.1] - 2026-12-17
+
+### Bug Fixes
+
+- **Reset button** — Hard reset now holds EN low for 500 ms instead of 100 ms. Boards with a
+  larger RC delay on EN (e.g. ESP32-P4-Function-EV-Board) were not reset by the short pulse.
+
 ## [0.40.0] - 2026-11-22
 
 ## Replace vendored trbr crash decoder with src/panic module
