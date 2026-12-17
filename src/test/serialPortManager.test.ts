@@ -372,6 +372,62 @@ describe('SerialPortManager.filterPorts', () => {
     });
   });
 
+  describe('hardReset', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('serializes overlapping resets so each gets a full EN-low pulse', async () => {
+      vi.useFakeTimers();
+      const calls: Array<{ dtr?: boolean; rts?: boolean }> = [];
+      const fakePort = {
+        set: vi.fn((opts: { dtr?: boolean; rts?: boolean }, cb: (err: Error | null) => void) => {
+          calls.push(opts);
+          cb(null);
+        }),
+      };
+      (manager as unknown as { port: unknown }).port = fakePort;
+      (manager as unknown as { _isConnected: boolean })._isConnected = true;
+
+      const first = manager.hardReset();
+      const second = manager.hardReset();
+
+      await vi.advanceTimersByTimeAsync(250);
+      // Second request must not assert RTS while the first pulse is active.
+      expect(calls).toEqual([{ dtr: false, rts: true }]);
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(calls).toEqual([
+        { dtr: false, rts: true },
+        { dtr: false, rts: false },
+        { dtr: false, rts: true },
+      ]);
+
+      await vi.advanceTimersByTimeAsync(499);
+      expect(calls).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      await Promise.all([first, second]);
+      expect(calls).toHaveLength(4);
+      expect(calls[3]).toEqual({ dtr: false, rts: false });
+    });
+
+    it('runs the next reset even if the previous one failed', async () => {
+      (manager as unknown as { port: unknown }).port = null;
+      await expect(manager.hardReset()).rejects.toThrow('Serial port not connected');
+
+      vi.useFakeTimers();
+      const fakePort = {
+        set: vi.fn((_o: unknown, cb: (err: Error | null) => void) => cb(null)),
+      };
+      (manager as unknown as { port: unknown }).port = fakePort;
+      (manager as unknown as { _isConnected: boolean })._isConnected = true;
+      const p = manager.hardReset();
+      await vi.advanceTimersByTimeAsync(500);
+      await p;
+      expect(fakePort.set).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe('writeBytes', () => {
     it('drains the port instance captured when the write started', async () => {
       const secondPort = { write: vi.fn(), drain: vi.fn() };

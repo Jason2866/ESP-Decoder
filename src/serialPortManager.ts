@@ -31,6 +31,7 @@ export class SerialPortManager extends vscode.Disposable {
 
   // Connection gating to prevent race conditions
   private _connectPromise: Promise<boolean> | null = null;
+  private _hardResetChain: Promise<void> = Promise.resolve();
   private _connectGeneration = 0; // Incremented on each connect attempt
   private _uploadOwner: symbol | null = null;
 
@@ -672,7 +673,17 @@ export class SerialPortManager extends vscode.Disposable {
    * USB-UART bridge is involved) the reset may not work. The port disappears when 
    * the chip resets, and ESP-Decoder tries to auto-reconnect to the same port before the reset.
    */
-  async hardReset(): Promise<void> {
+  hardReset(): Promise<void> {
+    // Serialize: overlapping requests (Reset button + MCP hard_reset, or
+    // repeated clicks) would otherwise interleave their RTS toggles and cut
+    // each other's EN-low pulse short. Each request runs only after the
+    // previous one has fully released EN.
+    const run = this._hardResetChain.then(() => this._hardResetOnce());
+    this._hardResetChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private async _hardResetOnce(): Promise<void> {
     if (!this.port || !this._isConnected) {
       throw new Error('Serial port not connected');
     }
