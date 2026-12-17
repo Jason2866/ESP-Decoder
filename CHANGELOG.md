@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.40.2] - 2026-12-17
+
+### Improvements
+
+- **Dependencies** — Updated `pioarduino-node-helpers` to 12.8.0 (`tar` 8, `ws` 8.23, `global-agent` 4),
+  fixing the high-severity `tar` and `ws` advisories reported by `npm audit`. Still runs on
+  VS Code 1.85 / Node 18.
+- **Build tooling** — `minimatch` override raised to `^11.0.13` and `@vscode/vsce-sign` added to
+  `allowScripts`; `npm install` now reports 0 vulnerabilities and no install-script warnings.
+
 ## [0.40.1] - 2026-12-17
 
 ### Bug Fixes
