@@ -51,6 +51,12 @@ export interface BridgeEnv {
 
 /** Give watching windows this long to claim a request before opening the URI. */
 export const URI_FALLBACK_DELAY_MS = 4000;
+/**
+ * After a live claim disappears (the claiming window reloads, so its extension
+ * host exits and a new one starts), wait this long for the window to reclaim
+ * the request before opening the URI.
+ */
+export const RECLAIM_GRACE_MS = 15_000;
 const POLL_INTERVAL_MS = 500;
 
 type JsonRpcId = string | number | null;
@@ -166,6 +172,7 @@ export class McpBridge {
     writeStartRequest({ ...owner, expiresAt: start + startTimeoutMs + 10_000 }, home);
     this.env.log(`No ESP Decoder MCP server for ${cwd} — asking VS Code to start one`);
     let uriOpened = false;
+    let lastLiveClaimAt: number | undefined;
     try {
       while (this.env.now() - start < startTimeoutMs) {
         await this.env.sleep(POLL_INTERVAL_MS);
@@ -182,8 +189,14 @@ export class McpBridge {
           throw new Error(`ESP Decoder MCP server failed to start: ${request.error ?? 'unknown error'}`);
         }
         // A claim of a window whose extension host died no longer counts.
+        const now = this.env.now();
         const claimed = request !== undefined && isClaimedByLiveHost(request);
-        if (!uriOpened && !claimed && this.env.now() - start >= URI_FALLBACK_DELAY_MS) {
+        if (claimed) {
+          lastLiveClaimAt = now;
+        }
+        // A window that held the claim is probably reloading: give it time to reclaim.
+        const reclaimPending = lastLiveClaimAt !== undefined && now - lastLiveClaimAt < RECLAIM_GRACE_MS;
+        if (!uriOpened && !claimed && !reclaimPending && now - start >= URI_FALLBACK_DELAY_MS) {
           uriOpened = true;
           const uri = startMcpUri(scheme, cwd);
           this.env.log(`No VS Code window claimed the request — opening ${uri}`);

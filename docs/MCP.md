@@ -56,6 +56,8 @@ There are two ways to connect an agent:
      project open in no window), the bridge opens
      `vscode://jason2866.esp-decoder/startMcp?workspace=…`; the extension then
      offers to open the project folder, and that window handles the request.
+     If the window that shows the prompt reloads, the bridge gives it 15 s to
+     claim the request again before it falls back to the URI.
 
    The bridge waits up to 120 s (confirmation included), then forwards the
    call. A server started this way runs until the window closes or
@@ -69,7 +71,8 @@ There are two ways to connect an agent:
    (workspace, port, pid). Multiple VS Code windows each get their own
    server; the bridge picks the one for its project. If
    `esp-decoder.mcp.port` is already taken by another window, an
-   agent-started server falls back to a free port automatically.
+   agent-started server falls back to a free port automatically (also when
+   `esp-decoder.mcp.enabled` or `esp-decoder.mcp.port` changes later).
    In a multi-root window only the **first** folder is served (it is the
    project `list_environments` / `upload_firmware` act on); an agent in
    another root gets the *Open Folder* offer instead.

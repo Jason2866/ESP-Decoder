@@ -1231,7 +1231,9 @@ function setupMcpServer(
         }
         stop();
         if (isEnabled()) {
-          void start();
+          // An agent-started session keeps its free-port fallback: without it a
+          // port held by another window would leave this one with no server.
+          void start(agentEnabled);
         }
       }
     }),

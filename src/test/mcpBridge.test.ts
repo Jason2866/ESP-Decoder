@@ -40,7 +40,14 @@ vi.mock('vscode', () => ({
 import * as vscode from 'vscode';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { McpBridge, tcpReachable, URI_FALLBACK_DELAY_MS, type BridgeEnv, type BridgeOptions } from '../mcpBridge.js';
+import {
+  McpBridge,
+  RECLAIM_GRACE_MS,
+  tcpReachable,
+  URI_FALLBACK_DELAY_MS,
+  type BridgeEnv,
+  type BridgeOptions,
+} from '../mcpBridge.js';
 import { parseBridgeArgs } from '../mcpBridgeMain.js';
 import { AgentStartHandler, bridgeRegisterCommand, installBridge } from '../mcpAgentStart.js';
 import {
@@ -399,6 +406,37 @@ describe('McpBridge + AgentStartHandler — starting the server on demand', () =
     await bridge.handleLine(initialize());
     expect(env.openUri).toHaveBeenCalledOnce();
     expect(output[0]).toMatchObject({ error: expect.anything() });
+  });
+
+  /** Claim the request by a live host until `liveUntil` ms, then by a dead one. */
+  function claimThenDie(env: BridgeEnv, liveUntil: number): void {
+    const origSleep = env.sleep;
+    let slept = 0;
+    env.sleep = async (ms) => {
+      slept += ms;
+      const claimedBy = slept <= liveUntil ? process.ppid : 2 ** 30;
+      for (const r of listStartRequests(home)) {
+        updateStartRequest(r, { status: 'prompting', claimedBy }, home);
+      }
+      await origSleep(ms);
+    };
+  }
+
+  it('does not open the URI while the claiming window reloads', async () => {
+    // Claimed live past the URI delay, then the host exits for less than the grace period.
+    const timeout = URI_FALLBACK_DELAY_MS * 2 + RECLAIM_GRACE_MS - 1000;
+    const { bridge, output, env } = makeBridge({ startTimeoutMs: timeout });
+    claimThenDie(env, URI_FALLBACK_DELAY_MS * 2);
+    await bridge.handleLine(initialize());
+    expect(env.openUri).not.toHaveBeenCalled();
+    expect(output[0]).toMatchObject({ error: { message: expect.stringMatching(/did not start/) } });
+  });
+
+  it('opens the URI once a lost claim is not reclaimed within the grace period', async () => {
+    const { bridge, env } = makeBridge({ startTimeoutMs: URI_FALLBACK_DELAY_MS * 2 + RECLAIM_GRACE_MS * 2 });
+    claimThenDie(env, URI_FALLBACK_DELAY_MS * 2);
+    await bridge.handleLine(initialize());
+    expect(env.openUri).toHaveBeenCalledOnce();
   });
 
   it('a window reclaims a request whose claiming extension host has died', async () => {
