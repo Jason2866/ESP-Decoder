@@ -609,6 +609,13 @@ const syntheticUploadExecutions = new Set<vscode.TaskExecution>();
  */
 const syntheticUploadLocks = new Map<vscode.TaskExecution, () => void>();
 
+/**
+ * Executions whose onDidEndTaskProcess handler owns the lock release. VS Code
+ * does not await that async handler before firing onDidEndTask, so the
+ * onDidEndTask fallback must leave these alone.
+ */
+const processEndHandling = new Set<vscode.TaskExecution>();
+
 function releaseSyntheticUploadLock(execution: vscode.TaskExecution): void {
   syntheticUploadLocks.get(execution)?.();
   syntheticUploadLocks.delete(execution);
@@ -809,28 +816,32 @@ function subscribeToPioarduinoEvents(
       log.appendLine(
         `[ESP Decoder] Intercepted upload-only task ended (exitCode=${event.exitCode})`,
       );
-
-      if (event.exitCode === 0) {
-        try {
-          await vscode.commands.executeCommand('esp-decoder.openMonitor', {
-            port: serial.selectedPath,
-            autoConnect: true,
-          });
-        } catch (err) {
-          log.appendLine(
-            `[ESP Decoder] Failed to open monitor after intercepted upload: ${err}`,
-          );
+      processEndHandling.add(event.execution);
+      try {
+        if (event.exitCode === 0) {
+          try {
+            await vscode.commands.executeCommand('esp-decoder.openMonitor', {
+              port: serial.selectedPath,
+              autoConnect: true,
+            });
+          } catch (err) {
+            log.appendLine(
+              `[ESP Decoder] Failed to open monitor after intercepted upload: ${err}`,
+            );
+          }
+        } else {
+          // Upload failed (or was cancelled): try to reacquire the port so any
+          // already-open monitor keeps working.
+          await reacquireWithRetry(serial, log);
         }
-      } else {
-        // Upload failed (or was cancelled): try to reacquire the port so any
-        // already-open monitor keeps working.
-        await reacquireWithRetry(serial, log);
-      }
 
-      // Clear suppression only after handover operations complete, so any
-      // pioarduino onDidUpload for the synthetic task is still suppressed.
-      syntheticUploadExecutions.delete(event.execution);
-      releaseSyntheticUploadLock(event.execution);
+        // Clear suppression only after handover operations complete, so any
+        // pioarduino onDidUpload for the synthetic task is still suppressed.
+        syntheticUploadExecutions.delete(event.execution);
+      } finally {
+        processEndHandling.delete(event.execution);
+        releaseSyntheticUploadLock(event.execution);
+      }
     }),
   );
 
@@ -839,7 +850,10 @@ function subscribeToPioarduinoEvents(
   // started).  Set.delete is a no-op for executions already removed above.
   context.subscriptions.push(
     vscode.tasks.onDidEndTask((event) => {
-      if (event.execution.task.definition?.[INTERCEPTED_TASK_MARKER]) {
+      if (
+        event.execution.task.definition?.[INTERCEPTED_TASK_MARKER] &&
+        !processEndHandling.has(event.execution)
+      ) {
         syntheticUploadExecutions.delete(event.execution);
         releaseSyntheticUploadLock(event.execution);
       }
@@ -865,11 +879,18 @@ function subscribeToPioarduinoEvents(
     log.appendLine('[ESP Decoder] Subscribed to pioarduino upload lifecycle events');
 
     // Held from onWillUpload until onDidUpload has reacquired the port.
-    let releasePioUploadLock: (() => void) | undefined;
-    const takePioUploadLock = () => {
-      const release = releasePioUploadLock;
-      releasePioUploadLock = undefined;
-      return release;
+    let pioUploadLock: { port: string | undefined; release: () => void } | undefined;
+    /** Take the lock if this upload event belongs to it (same port, or 'auto'). */
+    const takePioUploadLock = (port: string | undefined) => {
+      const lock = pioUploadLock;
+      if (!lock) {
+        return undefined;
+      }
+      if (port && lock.port && !isSameSerialPort(port, lock.port)) {
+        return undefined; // another port's upload finished — keep ours
+      }
+      pioUploadLock = undefined;
+      return lock.release;
     };
 
     context.subscriptions.push(
@@ -891,8 +912,8 @@ function subscribeToPioarduinoEvents(
         );
 
         // Block MCP serial actions until onDidUpload has reacquired the port.
-        takePioUploadLock()?.();
-        releasePioUploadLock = serial.beginExternalUpload();
+        takePioUploadLock(port)?.();
+        pioUploadLock = { port, release: serial.beginExternalUpload() };
 
         // Tell pioarduino to wait until we have fully released the port.
         waitUntil(serial.releasePort());
@@ -905,7 +926,7 @@ function subscribeToPioarduinoEvents(
         // terminate the combined "Upload and Monitor" task as part of the
         // early-intercept flow above.  The synthetic upload-only task
         // handles its own lifecycle via onDidEndTaskProcess.
-        const releaseUploadLock = takePioUploadLock();
+        const releaseUploadLock = takePioUploadLock(port);
         if (suppressingCombinedTask || syntheticUploadExecutions.size > 0) {
           log.appendLine(
             `[ESP Decoder] Ignoring onDidUpload (exitCode=${exitCode}) — intercepted upload in progress`,
@@ -1018,8 +1039,16 @@ function setupMcpServer(
 
   const mcpConfig = () => vscode.workspace.getConfiguration('esp-decoder');
   const isEnabled = () => agentEnabled || mcpConfig().get<boolean>('mcp.enabled', false);
-  const workspaceFolderPaths = () =>
-    (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+  /**
+   * The project the MCP tools operate on (list_environments, upload_firmware):
+   * the first workspace folder. Only this root is advertised to the bridge and
+   * matched against start requests, so an agent in another root of a
+   * multi-root window never drives (or flashes) the wrong project.
+   */
+  const servedFolders = () => {
+    const folder = getWorkspaceFolder();
+    return folder ? [folder] : [];
+  };
 
   /** Let the stdio bridge (dist/mcpBridge.js) find this window's server. */
   const advertise = () => {
@@ -1029,7 +1058,7 @@ function setupMcpServer(
     }
     const url = mcpServer.url;
     const port = Number(new URL(url).port);
-    for (const workspace of workspaceFolderPaths()) {
+    for (const workspace of servedFolders()) {
       try {
         writeServerDiscovery({ workspace, port, pid: process.pid, url });
         advertised.push(workspace);
@@ -1066,10 +1095,24 @@ function setupMcpServer(
    *   free port instead — used for agent starts, where the stdio bridge finds
    *   the port through the discovery file (several windows can coexist).
    */
-  const start = async (ephemeralFallback = false) => {
+  let starting: Promise<void> | undefined;
+  /** Start the server, or join a startup already in flight (activation vs. agent request). */
+  const start = (ephemeralFallback = false): Promise<void> => {
     if (mcpServer || !isEnabled()) {
-      return;
+      return Promise.resolve();
     }
+    if (!starting) {
+      const attempt = doStart(ephemeralFallback).finally(() => {
+        if (starting === attempt) {
+          starting = undefined;
+        }
+      });
+      starting = attempt;
+    }
+    return starting;
+  };
+
+  const doStart = async (ephemeralFallback: boolean) => {
     const generation = ++startGeneration;
     const port = getPort();
     lastStartError = undefined;
@@ -1115,6 +1158,9 @@ function setupMcpServer(
 
   const stop = () => {
     startGeneration++;
+    // A startup still in flight is now stale (generation check); don't let
+    // later start() calls join it.
+    starting = undefined;
     unadvertise();
     mcpServer?.dispose();
     mcpServer = undefined;
@@ -1122,19 +1168,24 @@ function setupMcpServer(
 
   const agentStart = new AgentStartHandler({
     log,
-    getWorkspaceFolders: workspaceFolderPaths,
+    getWorkspaceFolders: servedFolders,
     startForAgent: async () => {
       agentEnabled = true;
       await start(true);
+      if (!mcpServer) {
+        // A joined activation startup has no free-port fallback: retry with it.
+        await start(true);
+      }
       return mcpServer ? undefined : (lastStartError ?? 'server did not start');
     },
   });
-  agentStart.start();
   const bridgePath = installBridge(context.extensionPath);
 
   if (isEnabled()) {
     void start();
   }
+  // After the activation start, so a pending request joins that startup.
+  agentStart.start();
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {

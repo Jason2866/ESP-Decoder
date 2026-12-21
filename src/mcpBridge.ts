@@ -142,7 +142,8 @@ export class McpBridge {
 
     const { cwd, home, scheme, startTimeoutMs } = this.options;
     const start = this.env.now();
-    writeStartRequest({ workspace: cwd, requestedAt: start, pid: this.env.pid }, home);
+    const owner = { requestedAt: start, pid: this.env.pid };
+    writeStartRequest({ workspace: cwd, ...owner }, home);
     this.env.log(`No ESP Decoder MCP server for ${cwd} — asking VS Code to start one`);
     let uriOpened = false;
     try {
@@ -153,7 +154,9 @@ export class McpBridge {
           this.env.log(`ESP Decoder MCP server is up at ${url}`);
           return url;
         }
-        const request = readStartRequest(cwd, home, this.env.now());
+        const stored = readStartRequest(cwd, home, this.env.now());
+        const request =
+          stored && stored.pid === owner.pid && stored.requestedAt === owner.requestedAt ? stored : undefined;
         if (request?.status === 'denied') {
           throw new Error('Starting the ESP Decoder MCP server was declined in VS Code');
         }
@@ -175,7 +178,8 @@ export class McpBridge {
           'open this project in VS Code with the ESP Decoder extension and confirm the start prompt'
       );
     } finally {
-      removeStartRequest(cwd, home);
+      // Leave a request that another bridge for the same project wrote meanwhile.
+      removeStartRequest(cwd, home, owner);
     }
   }
 
@@ -244,7 +248,19 @@ export class McpBridge {
       return;
     }
 
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err) {
+      // The request reached the server (side effects may have happened): no retry.
+      const message = `ESP Decoder MCP server connection lost while reading the response: ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      this.env.log(message);
+      this.url = undefined;
+      failAll(message);
+      return;
+    }
     let replies: JsonRpcMessage[] = [];
     try {
       replies = parseBody(text, response.headers.get('content-type') ?? '');

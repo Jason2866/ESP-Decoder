@@ -29,6 +29,8 @@ Server stays off (`esp-decoder.mcp.enabled: false`) unless noted.
 - [ ] Agent started in a **sub-folder** of the project → same window is used
 - [ ] **Two VS Code windows** with different projects → only the matching
       window prompts; the other stays silent
+- [ ] **Multi-root window `[A, B]`** → agent in A uses this window; agent in B
+      is *not* served here (gets the *Open Folder* offer), never A's firmware
 - [ ] **Two windows, both agent-started** → second server falls back to a free
       port (output channel: "port 37373 is in use — using a free port"); both agents work
 - [ ] **Project not open in any window** (VS Code running) → after ~4 s the
@@ -61,6 +63,12 @@ Server stays off (`esp-decoder.mcp.enabled: false`) unless noted.
       ESP Decoder monitor has taken over
 - [ ] Upload to a **different port** than the monitored one → no lock
 - [ ] After a failed upload the lock is released and tools work again
+- [ ] Reconnect fails after upload (e.g. board unplugged) → lock clears,
+      `get_status.connected` is `false`, `connect` works once the board is back
+- [ ] pioarduino "Upload and Monitor": lock still held while the ESP Decoder
+      monitor opens (MCP `send_serial` refused until handover completes)
+- [ ] `mcp.enabled: true` + pending agent request at window start
+      (`agentStart: always`) → exactly one server starts, request succeeds
 
 ## esptool (prebuilt firmware image)
 

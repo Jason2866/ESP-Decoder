@@ -70,6 +70,9 @@ There are two ways to connect an agent:
    server; the bridge picks the one for its project. If
    `esp-decoder.mcp.port` is already taken by another window, an
    agent-started server falls back to a free port automatically.
+   In a multi-root window only the **first** folder is served (it is the
+   project `list_environments` / `upload_firmware` act on); an agent in
+   another root gets the *Open Folder* offer instead.
 
 ### B. Direct HTTP
 
@@ -141,8 +144,10 @@ written at offset `0x0` with esptool. Choose either `environment` or
 `upload_firmware` or from pioarduino), every tool that touches the serial
 port is refused: `connect`, `disconnect`, `send_serial`, `hard_reset`,
 `provision_wifi` and a second `upload_firmware`. Read-only tools keep working.
-Poll `get_status.uploadInProgress` until it is `false`; the port is
-reconnected automatically by then.
+Poll `get_status.uploadInProgress` until it is `false`. The extension tries
+to reconnect the port before the lock clears, but that can fail (e.g. the
+board re-enumerated under a new path): check `get_status.connected` and call
+`connect` if it is `false`.
 
 ## Security
 

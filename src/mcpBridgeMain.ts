@@ -14,6 +14,7 @@
  */
 
 import { spawn } from 'child_process';
+import * as path from 'path';
 import { McpBridge, tcpReachable, type BridgeOptions } from './mcpBridge';
 
 export function parseBridgeArgs(argv: string[], env: NodeJS.ProcessEnv, cwd: string): BridgeOptions {
@@ -37,7 +38,8 @@ export function parseBridgeArgs(argv: string[], env: NodeJS.ProcessEnv, cwd: str
     };
     switch (arg) {
       case '--cwd':
-        options.cwd = value();
+        // Relative to the launch directory; the extension must see an absolute path.
+        options.cwd = path.resolve(cwd, value());
         break;
       case '--port':
         options.port = Number(value());

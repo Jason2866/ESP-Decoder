@@ -20,6 +20,7 @@ import {
   serversDir,
   startMcpUri,
   START_REQUEST_MAX_AGE_MS,
+  updateStartRequest,
   workspaceKey,
   writeServerDiscovery,
   writeStartRequest,
@@ -51,7 +52,8 @@ describe('workspace paths', () => {
     expect(normalizeWorkspacePath('/A/B', 'linux')).not.toBe(normalizeWorkspacePath('/a/b', 'linux'));
 
     const link = path.join(tmp, 'link');
-    fs.symlinkSync(ws, link);
+    // 'junction' needs no privilege on Windows; ignored elsewhere.
+    fs.symlinkSync(ws, link, 'junction');
     expect(sameWorkspace(link, ws)).toBe(true);
     expect(workspaceKey(link)).toBe(workspaceKey(ws));
   });
@@ -61,6 +63,9 @@ describe('workspace paths', () => {
     expect(isInsideWorkspace(path.join(ws, 'src', 'deep'), ws)).toBe(true);
     expect(isInsideWorkspace(tmp, ws)).toBe(false);
     expect(isInsideWorkspace(ws + '-other', ws)).toBe(false);
+    // Names that merely start with two dots are inside, '..' components are not.
+    expect(isInsideWorkspace(path.join(ws, '..build'), ws)).toBe(true);
+    expect(isInsideWorkspace(path.join(ws, '..', 'x'), ws)).toBe(false);
   });
 
   it('builds the start URI with an encoded workspace', () => {
@@ -98,6 +103,13 @@ describe('server discovery', () => {
     expect(findServerDiscovery(tmp, home)).toBeUndefined();
   });
 
+  it('walks the real ancestors of a symlinked start directory', () => {
+    writeServerDiscovery(entry(), home);
+    const alias = path.join(tmp, 'alias');
+    fs.symlinkSync(path.join(ws, 'src', 'deep'), alias, 'junction');
+    expect(findServerDiscovery(alias, home)?.url).toBe(entry().url);
+  });
+
   it('only removes the file of the owning process', () => {
     writeServerDiscovery(entry(), home);
     removeServerDiscovery(ws, process.pid + 1, home);
@@ -125,6 +137,27 @@ describe('start requests', () => {
     writeStartRequest({ workspace: ws, requestedAt: now, pid: 1 }, home);
     writeStartRequest({ workspace: other, requestedAt: now - START_REQUEST_MAX_AGE_MS - 1, pid: 2 }, home);
     expect(listStartRequests(home, now).map((r) => r.pid)).toEqual([1]);
+  });
+
+  it('updates and removes a request only for its owner', () => {
+    const now = Date.now();
+    const a = { workspace: ws, requestedAt: now, pid: 1 };
+    const b = { workspace: ws, requestedAt: now + 1, pid: 2 };
+    writeStartRequest(a, home);
+    writeStartRequest(b, home); // bridge B replaces A's request
+
+    expect(updateStartRequest(a, { status: 'denied' }, home)).toBe(false);
+    const current = readStartRequest(ws, home, now);
+    expect(current?.pid).toBe(2);
+    expect(current?.status).toBeUndefined();
+
+    removeStartRequest(ws, home, a);
+    expect(readStartRequest(ws, home, now)?.pid).toBe(2);
+
+    expect(updateStartRequest(b, { status: 'prompting' }, home)).toBe(true);
+    expect(readStartRequest(ws, home, now)?.status).toBe('prompting');
+    removeStartRequest(ws, home, b);
+    expect(readStartRequest(ws, home, now)).toBeUndefined();
   });
 
   it('returns nothing when the directory does not exist', () => {

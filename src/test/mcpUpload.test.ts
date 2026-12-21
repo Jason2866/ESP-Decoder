@@ -107,7 +107,14 @@ fs.mkdirSync(penvBin);
 fs.writeFileSync(path.join(workspace, 'build', 'merged.bin'), Buffer.alloc(16, 0xff));
 fs.writeFileSync(path.join(workspace, 'build', 'empty.bin'), '');
 fs.writeFileSync(path.join(outside, 'evil.bin'), Buffer.alloc(16, 0xaa));
-fs.symlinkSync(path.join(outside, 'evil.bin'), path.join(workspace, 'build', 'link.bin'));
+// File symlinks need a privilege on Windows (admin / Developer Mode): skip only
+// the symlink case when unavailable instead of failing the whole suite.
+let canSymlink = true;
+try {
+  fs.symlinkSync(path.join(outside, 'evil.bin'), path.join(workspace, 'build', 'link.bin'));
+} catch {
+  canSymlink = false;
+}
 const esptoolName = process.platform === 'win32' ? 'esptool.exe' : 'esptool';
 const pioName = process.platform === 'win32' ? 'pio.exe' : 'pio';
 fs.writeFileSync(path.join(penvBin, esptoolName), '');
@@ -292,7 +299,6 @@ describe('runUpload — prebuilt firmware image (esptool)', () => {
   it.each([
     ['a relative path escaping the workspace', '../outside/evil.bin'],
     ['an absolute path outside the workspace', path.join(outside, 'evil.bin')],
-    ['a symlink pointing outside the workspace', 'build/link.bin'],
   ])('rejects %s', async (_label, firmwarePath) => {
     const serial = makeSerial();
     await expect(
@@ -300,6 +306,14 @@ describe('runUpload — prebuilt firmware image (esptool)', () => {
     ).rejects.toThrow(/inside the open workspace/);
     expect(serial.releasePort).not.toHaveBeenCalled();
     expect(spawnSyncMock).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!canSymlink)('rejects a symlink pointing outside the workspace', async () => {
+    const serial = makeSerial();
+    await expect(
+      runUpload(asSerial(serial), workspace, undefined, 'build/link.bin', log)
+    ).rejects.toThrow(/inside the open workspace/);
+    expect(serial.releasePort).not.toHaveBeenCalled();
   });
 
   it('rejects an empty image and a directory', async () => {

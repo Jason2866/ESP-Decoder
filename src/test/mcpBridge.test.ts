@@ -218,6 +218,26 @@ describe('McpBridge — proxying to a running server', () => {
     expect(output[0]).toMatchObject({ id: 1, result: expect.anything() });
   });
 
+  it('answers with an error (no retry) when the response body cannot be read', async () => {
+    const server = new EspDecoderMcpHttpServer(makeDeps());
+    servers.push(server);
+    await server.start(0);
+    const { bridge, output, env } = makeBridge({ port: Number(new URL(server.url!).port), autoStart: false });
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => {
+        throw new Error('socket hang up');
+      },
+    }) as unknown as Response);
+    env.fetch = fetchSpy as unknown as typeof fetch;
+
+    await bridge.handleLine(call(4, 'tools/call', { name: 'hard_reset', arguments: {} }));
+    expect(output[0]).toMatchObject({ id: 4, error: { message: expect.stringMatching(/socket hang up/) } });
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
   it('answers malformed input with a parse error', async () => {
     const { bridge, output } = makeBridge({});
     await bridge.handleLine('{nope');
@@ -419,7 +439,9 @@ describe('bridge helpers', () => {
     });
     expect(
       parseBridgeArgs(['--cwd', '/x', '--port', '4000', '--scheme', 'cursor', '--timeout', '5', '--no-auto-start'], {}, '/p')
-    ).toEqual({ cwd: '/x', port: 4000, scheme: 'cursor', startTimeoutMs: 5000, autoStart: false });
+    ).toEqual({ cwd: path.resolve('/x'), port: 4000, scheme: 'cursor', startTimeoutMs: 5000, autoStart: false });
+    // A relative --cwd resolves against the launch directory.
+    expect(parseBridgeArgs(['--cwd', 'fw'], {}, path.resolve('/p')).cwd).toBe(path.resolve('/p', 'fw'));
     expect(parseBridgeArgs([], { ESP_DECODER_MCP_PORT: '4001', ESP_DECODER_MCP_SCHEME: 'vscode-insiders' }, '/p'))
       .toMatchObject({ port: 4001, scheme: 'vscode-insiders' });
   });
@@ -444,6 +466,12 @@ describe('bridge helpers', () => {
     );
     expect(bridgeRegisterCommand('C:\\Users\\A B\\.esp-decoder\\mcp-bridge.js', 'vscode', 'win32')).toBe(
       'claude mcp add esp-decoder -- node "C:\\Users\\A B\\.esp-decoder\\mcp-bridge.js"'
+    );
+    expect(bridgeRegisterCommand('C:\\Users\\A&B\\b.js', 'vscode', 'win32')).toBe(
+      'claude mcp add esp-decoder -- node "C:\\Users\\A&B\\b.js"'
+    );
+    expect(bridgeRegisterCommand('C:\\Users\\AB\\b.js', 'vscode', 'win32')).toBe(
+      'claude mcp add esp-decoder -- node C:\\Users\\AB\\b.js'
     );
   });
 

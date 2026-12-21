@@ -17,7 +17,7 @@ import {
   isInsideWorkspace,
   listStartRequests,
   START_MCP_URI_PATH,
-  writeStartRequest,
+  updateStartRequest,
   type StartRequest,
 } from './mcpDiscovery';
 
@@ -72,9 +72,10 @@ export class AgentStartHandler implements vscode.Disposable {
     await Promise.all(pending.map((r) => this.handle(r)));
   }
 
-  private update(request: StartRequest, patch: Partial<StartRequest>): void {
+  /** Update only if the file still holds this request (another bridge may have replaced it). */
+  private update(request: StartRequest, patch: Partial<Pick<StartRequest, 'status' | 'error'>>): void {
     try {
-      writeStartRequest({ ...request, ...patch }, this.deps.home);
+      updateStartRequest(request, patch, this.deps.home);
     } catch (err) {
       this.deps.log.appendLine(`[ESP Decoder] MCP: failed to update start request: ${err}`);
     }
@@ -208,7 +209,8 @@ export function bridgeRegisterCommand(
 ): string {
   let quoted = bridgePath;
   if (platform === 'win32') {
-    quoted = /\s/.test(bridgePath) ? `"${bridgePath}"` : bridgePath;
+    // cmd.exe: quote whitespace and metacharacters such as & | < > ^ ( )
+    quoted = /[\s&|<>^(),;=!]/.test(bridgePath) ? `"${bridgePath}"` : bridgePath;
   } else if (/[^\w@%+=:,./-]/.test(bridgePath)) {
     quoted = `'${bridgePath.replace(/'/g, `'\\''`)}'`;
   }

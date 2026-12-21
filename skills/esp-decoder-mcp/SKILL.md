@@ -75,4 +75,5 @@ After editing firmware source:
 - One upload at a time; the tool rejects concurrent uploads.
 - While an upload runs (MCP or pioarduino), `connect`, `disconnect`,
   `send_serial`, `hard_reset` and `provision_wifi` are refused. Wait for
-  `get_status.uploadInProgress` to turn `false` before using them again.
+  `get_status.uploadInProgress` to turn `false` before using them again, then
+  check `get_status.connected` and call `connect` if the reconnect failed.

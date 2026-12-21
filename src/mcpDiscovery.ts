@@ -54,14 +54,31 @@ export function requestsDir(home = espDecoderHome()): string {
   return path.join(home, 'mcp', 'requests');
 }
 
+/**
+ * Resolve symlinks of the deepest existing ancestor and re-append the rest,
+ * so existing and not-yet-existing paths normalize consistently
+ * (e.g. macOS /var → /private/var).
+ */
+function realpathOfExistingPrefix(p: string): string {
+  const rest: string[] = [];
+  let current = p;
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(current), ...rest);
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return p;
+      }
+      rest.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 /** Normalize a workspace path for comparison (case-insensitive on macOS/Windows). */
 export function normalizeWorkspacePath(p: string, platform: NodeJS.Platform = process.platform): string {
-  let resolved = path.resolve(p);
-  try {
-    resolved = fs.realpathSync.native(resolved);
-  } catch {
-    // keep the resolved path when it does not exist (yet)
-  }
+  let resolved = realpathOfExistingPrefix(path.resolve(p));
   if (resolved.length > 1 && (resolved.endsWith('/') || resolved.endsWith('\\'))) {
     resolved = resolved.slice(0, -1);
   }
@@ -156,6 +173,12 @@ export function findServerDiscovery(
   home?: string
 ): ServerDiscovery | undefined {
   let dir = path.resolve(startDir);
+  try {
+    // Walk the real ancestors: a symlinked cwd may live outside the project tree.
+    dir = fs.realpathSync.native(dir);
+  } catch {
+    // keep the resolved path when it does not exist
+  }
   for (;;) {
     const entry = readServerDiscovery(dir, home);
     if (entry) {
@@ -200,8 +223,33 @@ export function readStartRequest(
   return request;
 }
 
-export function removeStartRequest(workspace: string, home?: string): void {
-  removeIf<StartRequest>(startRequestFile(workspace, home), () => true);
+/** Identifies one bridge's request (several bridges may share a workspace file). */
+export type StartRequestOwner = Pick<StartRequest, 'pid' | 'requestedAt'>;
+
+function isOwnedBy(request: StartRequest, owner: StartRequestOwner): boolean {
+  return request.pid === owner.pid && request.requestedAt === owner.requestedAt;
+}
+
+/** Remove the request; with `owner`, only if it still belongs to that bridge. */
+export function removeStartRequest(workspace: string, home?: string, owner?: StartRequestOwner): void {
+  removeIf<StartRequest>(startRequestFile(workspace, home), (r) => !owner || isOwnedBy(r, owner));
+}
+
+/**
+ * Update a request only if the file still holds that same request — another
+ * bridge may have replaced it meanwhile. Returns whether it was written.
+ */
+export function updateStartRequest(
+  request: StartRequest,
+  patch: Partial<Pick<StartRequest, 'status' | 'error'>>,
+  home?: string
+): boolean {
+  const current = readJson<StartRequest>(startRequestFile(request.workspace, home));
+  if (!current || !isOwnedBy(current, request)) {
+    return false;
+  }
+  writeStartRequest({ ...current, ...patch }, home);
+  return true;
 }
 
 /** vscode://jason2866.esp-decoder/startMcp?workspace=… (scheme: vscode, vscode-insiders, cursor, …). */
@@ -217,7 +265,7 @@ export function isInsideWorkspace(child: string, folder: string): boolean {
     return true;
   }
   const rel = path.relative(f, c);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 /** All fresh start requests (any workspace). */
