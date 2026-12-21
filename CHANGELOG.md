@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.41.0] - 2026-12-21
+
+### New Features
+
+- **Agent can start the MCP server** — A bundled stdio bridge lets an AI agent (e.g. Claude Code)
+  start the MCP server on demand: `claude mcp add esp-decoder -- node ~/.esp-decoder/mcp-bridge.js`
+  (copy it with *ESP Decoder: Copy MCP Bridge Command*). The window that has the agent's project
+  open asks for confirmation (new setting `esp-decoder.mcp.agentStart`: `ask` / `always` / `never`).
+  If no window has the project open, a `vscode://` link offers to open it. Works with several
+  windows (free-port fallback) and follows the server across reloads and port changes.
+- **Upload lock** — While a firmware upload runs (MCP, pioarduino upload or "Upload and Monitor"),
+  MCP tools that touch the serial port (`connect`, `disconnect`, `send_serial`, `hard_reset`,
+  `provision_wifi`, `upload_firmware`) are refused; read-only tools keep working.
+  `get_status` reports `uploadInProgress`.
+- **`upload_firmware`** — Optional `baudRate`; prebuilt images default to `upload_speed` from
+  `platformio.ini` (including `extra_configs`). Long uploads answer `{status: "running"}` after
+  45 s instead of letting the MCP client time out; the outcome appears in `get_status.lastUpload`.
+  The output tail is shorter (no ANSI codes, progress lines collapsed).
+
+### Bug Fixes
+
+- **esptool version** — Detected with `esptool version` (current esptool), falling back to
+  `--version` for older releases.
+- **MCP server** — Reports the port it actually bound.
+
+### Improvements
+
+- **Tests** — Broad automated coverage for the MCP HTTP transport, upload flow, upload lock and the
+  stdio bridge (including an end-to-end test); manual test checklist in `docs/MCP-testing-todo.md`.
+
 ## [0.40.2] - 2026-12-17
 
 ### Improvements
