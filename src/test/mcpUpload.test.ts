@@ -79,7 +79,11 @@ vi.mock('pioarduino-node-helpers', () => ({
   },
 }));
 
-vi.mock('../pioIntegration', () => ({ findPioEnvironments: vi.fn(async () => []) }));
+vi.mock('../pioIntegration', async (importOriginal) => ({
+  // Keep the real platformio.ini reader (extra_configs, ${…} references).
+  ...(await importOriginal<typeof import('../pioIntegration')>()),
+  findPioEnvironments: vi.fn(async () => []),
+}));
 vi.mock('../espIdfIntegration', () => ({ findEspIdfBuilds: vi.fn(async () => []) }));
 
 import * as childProcess from 'child_process';
@@ -88,6 +92,7 @@ import {
   MCP_UPLOAD_TASK_TYPE,
   compactUploadOutput,
   readPioUploadSpeed,
+  resolveUploadBaud,
   getLastUpload,
 } from '../mcpUpload.js';
 import { findPioEnvironments } from '../pioIntegration';
@@ -648,6 +653,19 @@ describe('upload baud rate', () => {
     expect(spawnMock).not.toHaveBeenCalled();
   });
 
+  it('reads upload_speed from extra_configs', () => {
+    const extra = path.join(workspace, 'upload.ini');
+    fs.writeFileSync(ini, '[platformio]\ndefault_envs = board\nextra_configs = upload.ini\n\n[env:board]\nboard = x\n');
+    fs.writeFileSync(extra, '[env:board]\nupload_speed = 115200\n');
+    try {
+      expect(readPioUploadSpeed(workspace)).toBe(115200);
+      expect(resolveUploadBaud(workspace)).toBe(115200);
+    } finally {
+      fs.rmSync(extra);
+      fs.rmSync(ini);
+    }
+  });
+
   it('reads upload_speed through extends and [env], and ignores non-numbers', () => {
     fs.writeFileSync(
       ini,
@@ -663,13 +681,16 @@ describe('upload baud rate', () => {
         'board = x',
         '[env:var]',
         'upload_speed = ${env.upload_speed}',
+        '[env:text]',
+        'upload_speed = fast',
         '[env:loop]',
         'extends = env:loop',
       ].join('\n')
     );
     expect(readPioUploadSpeed(workspace, 'child')).toBe(2000000);
     expect(readPioUploadSpeed(workspace, 'plain')).toBe(115200);
-    expect(readPioUploadSpeed(workspace, 'var')).toBeUndefined();
+    expect(readPioUploadSpeed(workspace, 'var')).toBe(115200); // ${…} resolved
+    expect(readPioUploadSpeed(workspace, 'text')).toBeUndefined(); // not a number
     expect(readPioUploadSpeed(workspace, 'loop')).toBe(115200);
     expect(readPioUploadSpeed(workspace)).toBe(115200);
     fs.rmSync(ini);

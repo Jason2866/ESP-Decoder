@@ -11,8 +11,7 @@ Checked so far on macOS 26 / VS Code, ESP32-P4-Function-EV-Board (chip v1.0, CP2
 
 ## Setup
 
-- [ ] `npm run package`, install the `.vsix` in VS Code
-      — partly: packaged (5.7 MB); the build was installed by replacing `dist/extension.js` in the installed 0.40.2, not via the `.vsix`
+- [x] `npm run package`, install the `.vsix` in VS Code
 - [x] `~/.esp-decoder/mcp-bridge.js` exists after activation
       — identical to `dist/mcpBridge.js`
 - [x] `ESP Decoder: Copy MCP Bridge Command` copies

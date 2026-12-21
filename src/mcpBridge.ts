@@ -198,7 +198,7 @@ export class McpBridge {
         const reclaimPending = lastLiveClaimAt !== undefined && now - lastLiveClaimAt < RECLAIM_GRACE_MS;
         if (!uriOpened && !claimed && !reclaimPending && now - start >= URI_FALLBACK_DELAY_MS) {
           uriOpened = true;
-          const uri = startMcpUri(scheme, cwd);
+          const uri = startMcpUri(scheme, cwd, owner.pid);
           this.env.log(`No VS Code window claimed the request — opening ${uri}`);
           await this.env.openUri(uri).catch((err) => {
             this.env.log(`Failed to open ${uri}: ${err instanceof Error ? err.message : err}`);

@@ -362,7 +362,7 @@ describe('McpBridge + AgentStartHandler — starting the server on demand', () =
     await bridge.handleLine(initialize(9));
     expect(env.openUri).toHaveBeenCalledOnce();
     expect(env.openUri).toHaveBeenCalledWith(
-      `cursor://jason2866.esp-decoder/startMcp?workspace=${encodeURIComponent(ws)}`
+      `cursor://jason2866.esp-decoder/startMcp?workspace=${encodeURIComponent(ws)}&pid=${process.pid}`
     );
     expect(output[0]).toMatchObject({ id: 9, error: { message: expect.stringMatching(/did not start within 10 s/) } });
   });
@@ -532,6 +532,21 @@ describe('AgentStartHandler.handleUri', () => {
     await win.handler.handleUri(uri(ws));
     expect(vscode.commands.executeCommand).not.toHaveBeenCalled();
     expect(listStartRequests(home)[0]?.status).toBe('denied');
+  });
+
+  it('acts only on the request of the bridge named by pid', async () => {
+    const now = Date.now();
+    writeStartRequest({ workspace: ws, requestedAt: now, pid: process.pid }, home);
+    writeStartRequest({ workspace: ws, requestedAt: now, pid: process.ppid }, home);
+    h.answer = 'Cancel';
+    const win = makeWindow([path.join(tmp, 'elsewhere')]);
+    await win.handler.handleUri({
+      path: '/startMcp',
+      query: `workspace=${encodeURIComponent(ws)}&pid=${process.ppid}`,
+    } as vscode.Uri);
+    const byPid = new Map(listStartRequests(home).map((r) => [r.pid, r.status]));
+    expect(byPid.get(process.ppid)).toBe('denied');
+    expect(byPid.get(process.pid)).toBeUndefined();
   });
 });
 

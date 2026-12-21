@@ -87,6 +87,9 @@ describe('workspace paths', () => {
     expect(startMcpUri('vscode', '/a b/c&d')).toBe(
       'vscode://jason2866.esp-decoder/startMcp?workspace=%2Fa%20b%2Fc%26d'
     );
+    expect(startMcpUri('vscode', '/p', 42)).toBe(
+      'vscode://jason2866.esp-decoder/startMcp?workspace=%2Fp&pid=42'
+    );
   });
 });
 

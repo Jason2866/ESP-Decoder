@@ -1022,9 +1022,18 @@ function isSameSerialPort(a: string, b: string): boolean {
 }
 
 function normalizePortPath(p: string): string {
+  let resolved = p;
+  if (p.startsWith('/')) {
+    // Linux aliases such as /dev/serial/by-id/… are symlinks to /dev/ttyUSB0.
+    try {
+      resolved = fs.realpathSync(p);
+    } catch {
+      // device not present (or not a path): compare the name as given
+    }
+  }
   // macOS: /dev/cu.usbmodemXXX ↔ /dev/tty.usbmodemXXX
   // Lowercase for case-insensitive comparison (e.g. COM3 vs com3 on Windows).
-  return p.replace(/^\/dev\/cu\./, '/dev/tty.').toLowerCase();
+  return resolved.replace(/^\/dev\/cu\./, '/dev/tty.').toLowerCase();
 }
 
 function isEspIdfBuildElf(elfPath: string): boolean {

@@ -324,8 +324,10 @@ export function urlPort(url: string): number {
 }
 
 /** vscode://jason2866.esp-decoder/startMcp?workspace=… (scheme: vscode, vscode-insiders, cursor, …). */
-export function startMcpUri(scheme: string, workspace: string): string {
-  return `${scheme}://${EXTENSION_ID}${START_MCP_URI_PATH}?workspace=${encodeURIComponent(workspace)}`;
+export function startMcpUri(scheme: string, workspace: string, pid?: number): string {
+  // pid names the bridge's own request: several bridges may wait for one workspace.
+  const owner = pid !== undefined ? `&pid=${pid}` : '';
+  return `${scheme}://${EXTENSION_ID}${START_MCP_URI_PATH}?workspace=${encodeURIComponent(workspace)}${owner}`;
 }
 
 /** True when `child` equals `folder` or lies inside it. */

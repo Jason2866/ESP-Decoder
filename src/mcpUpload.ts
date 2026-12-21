@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import { core as pioCore } from 'pioarduino-node-helpers';
-import { findPioEnvironments } from './pioIntegration';
+import { findPioEnvironments, readPlatformioSections } from './pioIntegration';
 import { findEspIdfBuilds } from './espIdfIntegration';
 import { SerialPortManager } from './serialPortManager';
 
@@ -95,48 +95,28 @@ export function compactUploadOutput(text: string): string {
   return endsWithNewline && out.length ? `${joined}\n` : joined;
 }
 
-/** Strip a trailing `;` comment and surrounding whitespace from an ini value. */
-function iniValue(raw: string): string {
-  return raw.replace(/\s;.*$/, '').trim();
-}
-
-/** Minimal platformio.ini reader: section name -> key -> value (no interpolation). */
+/**
+ * platformio.ini as section -> key -> value, through the project reader in
+ * pioIntegration so extra_configs and ${section.key} references apply.
+ */
 function readPlatformioIni(workspaceFolder: string): Map<string, Map<string, string>> | undefined {
-  let text: string;
+  let sections: ReturnType<typeof readPlatformioSections>;
   try {
-    text = fs.readFileSync(path.join(workspaceFolder, 'platformio.ini'), 'utf8');
+    sections = readPlatformioSections(workspaceFolder);
   } catch {
     return undefined;
   }
-  const sections = new Map<string, Map<string, string>>();
-  let current: Map<string, string> | undefined;
-  let lastKey: string | undefined;
-  for (const rawLine of text.split(/\r?\n/)) {
-    if (/^\s*[;#]/.test(rawLine) || rawLine.trim() === '') {
-      continue;
-    }
-    const section = rawLine.match(/^\s*\[([^\]]+)\]/);
-    if (section) {
-      current = new Map();
-      sections.set(section[1].trim(), current);
-      lastKey = undefined;
-      continue;
-    }
-    if (!current) {
-      continue;
-    }
-    if (/^\s/.test(rawLine) && lastKey) {
-      // Continuation line of a multi-line value.
-      current.set(lastKey, `${current.get(lastKey)}\n${iniValue(rawLine)}`);
-      continue;
-    }
-    const kv = rawLine.match(/^([^=]+)=(.*)$/);
-    if (kv) {
-      lastKey = kv[1].trim();
-      current.set(lastKey, iniValue(kv[2]));
-    }
+  if (!sections) {
+    return undefined;
   }
-  return sections;
+  // The project reader keeps inline ` ; comments`; PlatformIO strips them.
+  const stripComment = (value: string) => value.replace(/\s;.*$/, '').trim();
+  return new Map(
+    Object.entries(sections).map(([name, props]) => [
+      name,
+      new Map(Object.entries(props).map(([key, value]) => [key, stripComment(value)])),
+    ])
+  );
 }
 
 /**

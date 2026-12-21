@@ -149,12 +149,20 @@ export class AgentStartHandler implements vscode.Disposable {
     if (uri.path !== START_MCP_URI_PATH) {
       return;
     }
-    const workspace = new URLSearchParams(uri.query).get('workspace');
+    const params = new URLSearchParams(uri.query);
+    const workspace = params.get('workspace');
     if (!workspace) {
       return;
     }
+    // With a pid, act on exactly that bridge's request (a Cancel must not hit another one).
+    const pidParam = params.get('pid');
+    const pid = pidParam !== null ? Number(pidParam) : undefined;
     const request = listStartRequests(this.deps.home).find(
-      (r) => r.workspace === workspace && r.status !== 'denied' && r.status !== 'failed'
+      (r) =>
+        r.workspace === workspace &&
+        (pid === undefined || r.pid === pid) &&
+        r.status !== 'denied' &&
+        r.status !== 'failed'
     );
     if (!request) {
       this.deps.log.appendLine(`[ESP Decoder] MCP: ignoring startMcp URI without a pending request (${workspace})`);
