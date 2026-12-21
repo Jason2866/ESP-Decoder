@@ -372,6 +372,49 @@ describe('SerialPortManager.filterPorts', () => {
     });
   });
 
+  describe('external upload lock', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('reports uploadInProgress without blocking connect()', async () => {
+      expect(manager.uploadInProgress).toBe(false);
+      const release = manager.beginExternalUpload();
+      expect(manager.uploadInProgress).toBe(true);
+      manager.setPort('/dev/ttyUSB0');
+      // The extension must still be able to reacquire the port itself.
+      expect(await manager.connect()).toBe(true);
+      release();
+      expect(manager.uploadInProgress).toBe(false);
+    });
+
+    it('blocks acquireUploadOwnership while an external upload runs', () => {
+      const release = manager.beginExternalUpload();
+      expect(() => manager.acquireUploadOwnership()).toThrow(/already in progress/);
+      release();
+      manager.acquireUploadOwnership().release();
+    });
+
+    it('tracks overlapping locks independently and release is idempotent', () => {
+      const a = manager.beginExternalUpload();
+      const b = manager.beginExternalUpload();
+      a();
+      a();
+      expect(manager.uploadInProgress).toBe(true);
+      b();
+      expect(manager.uploadInProgress).toBe(false);
+    });
+
+    it('expires a lock whose end event never arrives', () => {
+      vi.useFakeTimers();
+      manager.beginExternalUpload(1000);
+      vi.advanceTimersByTime(999);
+      expect(manager.uploadInProgress).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(manager.uploadInProgress).toBe(false);
+    });
+  });
+
   describe('hardReset', () => {
     afterEach(() => {
       vi.useRealTimers();

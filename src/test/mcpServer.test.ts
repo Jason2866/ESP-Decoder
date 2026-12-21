@@ -70,6 +70,9 @@ import { EspDecoderWebviewPanel } from '../webviewPanel.js';
 import { SerialPortManager } from '../serialPortManager.js';
 import { buildMcpServer, McpServerDeps, MonitorDataSource } from '../mcpServer.js';
 import * as crashDecoder from '../crashDecoder.js';
+import * as pioIntegration from '../pioIntegration.js';
+import * as espIdfIntegration from '../espIdfIntegration.js';
+import * as improvWiFi from '../improvWiFi.js';
 import type { CrashEvent } from '../crashDecoder.js';
 import type { UploadResult } from '../mcpUpload.js';
 
@@ -278,7 +281,7 @@ async function callTool(client: Client, name: string, args: Record<string, unkno
 }
 
 describe('MCP tools', () => {
-  it('lists all 11 tools', async () => {
+  it('lists all 12 tools', async () => {
     const client = await connectClient(makeDeps());
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
@@ -330,6 +333,62 @@ describe('MCP tools', () => {
 
     await expect(callTool(client, 'connect', { port: '/dev/cu.usbserial-1' })).rejects.toThrow(/upload owns/i);
     expect(serial.connect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['connect', { port: '/dev/cu.usbserial-1' }, 'connect'],
+    ['disconnect', {}, 'disconnect'],
+    ['send_serial', { data: 'x' }, 'sendData'],
+    ['hard_reset', {}, 'hardReset'],
+  ] as const)('rejects %s while an upload owns the serial port', async (tool, args, method) => {
+    const serial = makeFakeSerial({
+      ports: [{ path: '/dev/cu.usbserial-1' }],
+      baudRate: 115200,
+      isConnected: true,
+      connectResult: true,
+      uploadInProgress: true,
+    });
+    const client = await connectClient(makeDeps({ serial }));
+
+    await expect(callTool(client, tool, args)).rejects.toThrow(/upload owns the serial port/);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect((serial as any)[method]).not.toHaveBeenCalled();
+  });
+
+  it('rejects provision_wifi and upload_firmware while an upload owns the serial port', async () => {
+    const serial = makeFakeSerial({
+      ports: [],
+      baudRate: 115200,
+      isConnected: true,
+      connectResult: true,
+      uploadInProgress: true,
+    });
+    const improvSpy = vi.spyOn(improvWiFi, 'withImprovSession');
+    const runUpload = vi.fn();
+    const client = await connectClient(makeDeps({ serial, runUpload }));
+    try {
+      await expect(callTool(client, 'provision_wifi', { ssid: 'x' })).rejects.toThrow(/upload owns/);
+      await expect(callTool(client, 'upload_firmware')).rejects.toThrow(/upload owns/);
+      expect(improvSpy).not.toHaveBeenCalled();
+      expect(runUpload).not.toHaveBeenCalled();
+    } finally {
+      improvSpy.mockRestore();
+    }
+  });
+
+  it('keeps read-only tools available during an upload and reports it in get_status', async () => {
+    const serial = makeFakeSerial({
+      ports: [{ path: '/dev/cu.usbserial-1' }],
+      baudRate: 115200,
+      isConnected: false,
+      connectResult: true,
+      uploadInProgress: true,
+    });
+    const client = await connectClient(makeDeps({ serial, data: makeDataSource(['a']) }));
+    expect(await callTool(client, 'get_status')).toMatchObject({ uploadInProgress: true });
+    expect((await callTool(client, 'read_serial')).lines).toEqual(['a']);
+    expect((await callTool(client, 'list_ports')).ports).toHaveLength(1);
+    expect((await callTool(client, 'list_crashes')).crashes).toEqual([]);
   });
 
   it('connect auto-selects the single available port', async () => {
@@ -642,6 +701,180 @@ describe('MCP tools', () => {
     });
     expect(result).toEqual(uploadResult);
     expect(runUpload).toHaveBeenCalledWith(undefined, 'build_output/firmware/test.factory.bin');
+  });
+
+  it('every tool carries a description and the expected safety annotations', async () => {
+    const client = await connectClient(makeDeps());
+    const { tools } = await client.listTools();
+    for (const tool of tools) {
+      expect(tool.description, tool.name).toBeTruthy();
+    }
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    for (const name of ['list_ports', 'get_status', 'read_serial', 'list_crashes', 'list_environments']) {
+      expect(byName.get(name)?.annotations?.readOnlyHint, name).toBe(true);
+    }
+    for (const name of ['hard_reset', 'provision_wifi', 'upload_firmware']) {
+      expect(byName.get(name)?.annotations?.destructiveHint, name).toBe(true);
+    }
+  });
+
+  it('connect rejects an invalid port path', async () => {
+    const serial = makeFakeSerial({ ports: [], baudRate: 115200, isConnected: false, connectResult: true });
+    vi.mocked(serial.setPort).mockReturnValue(false);
+    const client = await connectClient(makeDeps({ serial }));
+    await expect(callTool(client, 'connect', { port: 'bogus' })).rejects.toThrow(/Invalid port path/);
+    expect(serial.connect).not.toHaveBeenCalled();
+  });
+
+  it('connect reports a missing board when no ports exist', async () => {
+    const serial = makeFakeSerial({ ports: [], baudRate: 115200, isConnected: false, connectResult: true });
+    const client = await connectClient(makeDeps({ serial }));
+    await expect(callTool(client, 'connect')).rejects.toThrow(/No serial ports found/);
+  });
+
+  it('connect keeps an already selected port instead of re-listing', async () => {
+    const serial = makeFakeSerial({
+      ports: [{ path: '/dev/cu.a' }, { path: '/dev/cu.b' }],
+      selectedPath: '/dev/cu.b',
+      baudRate: 115200,
+      isConnected: false,
+      connectResult: true,
+    });
+    const client = await connectClient(makeDeps({ serial }));
+    const result = await callTool(client, 'connect');
+    expect(result.port).toBe('/dev/cu.b');
+    expect(serial.listPorts).not.toHaveBeenCalled();
+  });
+
+  it.each([0, -9600, 1.5])('connect rejects baud rate %s via schema validation', async (baudRate) => {
+    const deps = makeDeps();
+    const client = await connectClient(deps);
+    await expect(callTool(client, 'connect', { baudRate })).rejects.toThrow();
+    expect(deps.serial.connect).not.toHaveBeenCalled();
+  });
+
+  it('disconnect closes the port', async () => {
+    const deps = makeDeps();
+    const client = await connectClient(deps);
+    expect(await callTool(client, 'disconnect')).toEqual({ connected: false });
+    expect(deps.serial.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('send_serial appends a newline by default and can send raw text', async () => {
+    const deps = makeDeps();
+    const client = await connectClient(deps);
+    expect(await callTool(client, 'send_serial', { data: 'help' })).toEqual({ sent: true });
+    await callTool(client, 'send_serial', { data: 'AT', append_newline: false });
+    expect(vi.mocked(deps.serial.sendData).mock.calls).toEqual([['help\n'], ['AT']]);
+  });
+
+  it('send_serial surfaces serial errors as tool errors', async () => {
+    const deps = makeDeps();
+    vi.mocked(deps.serial.sendData).mockRejectedValue(new Error('Serial port not connected'));
+    const client = await connectClient(deps);
+    await expect(callTool(client, 'send_serial', { data: 'x' })).rejects.toThrow(/not connected/);
+  });
+
+  it('send_serial requires data', async () => {
+    const deps = makeDeps();
+    const client = await connectClient(deps);
+    await expect(callTool(client, 'send_serial', {})).rejects.toThrow();
+    expect(deps.serial.sendData).not.toHaveBeenCalled();
+  });
+
+  it('hard_reset toggles the board reset', async () => {
+    const deps = makeDeps();
+    const client = await connectClient(deps);
+    expect(await callTool(client, 'hard_reset')).toEqual({ reset: true });
+    expect(deps.serial.hardReset).toHaveBeenCalledOnce();
+  });
+
+  it('read_serial applies defaults and validates bounds', async () => {
+    const lines = Array.from({ length: 300 }, (_, i) => `line ${i}`);
+    const client = await connectClient(makeDeps({ data: makeDataSource(lines) }));
+
+    const page = await callTool(client, 'read_serial');
+    expect(page.lines).toHaveLength(200);
+    expect(page.next_cursor).toBe(200);
+    expect(page.dropped).toBe(false);
+
+    await expect(callTool(client, 'read_serial', { max_lines: 1001 })).rejects.toThrow();
+    await expect(callTool(client, 'read_serial', { max_lines: 0 })).rejects.toThrow();
+    await expect(callTool(client, 'read_serial', { after_cursor: -1 })).rejects.toThrow();
+  });
+
+  it('read_serial strips OSC sequences as well as CSI', async () => {
+    const client = await connectClient(makeDeps({
+      data: makeDataSource(['\x1b]0;title\x07text\x1b[?25l done']),
+    }));
+    const { lines } = await callTool(client, 'read_serial');
+    expect(lines).toEqual(['text done']);
+  });
+
+  it('provision_wifi runs an Improv session and returns the device URL', async () => {
+    const provision = vi.fn(async () => ({ nextUrl: 'http://192.168.1.50' }));
+    const spy = vi.spyOn(improvWiFi, 'withImprovSession').mockImplementation(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      async (_transport, _timeout, fn) => fn({ provision } as any)
+    );
+    const deps = makeDeps();
+    const client = await connectClient(deps);
+    try {
+      const result = await callTool(client, 'provision_wifi', { ssid: 'HomeNet' });
+      expect(result).toEqual({ provisioned: true, nextUrl: 'http://192.168.1.50' });
+      expect(provision).toHaveBeenCalledWith('HomeNet', '');
+      expect(spy.mock.calls[0][0]).toBe(deps.serial);
+      expect(spy.mock.calls[0][1]).toBe(30000);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('provision_wifi surfaces Improv failures', async () => {
+    const spy = vi.spyOn(improvWiFi, 'withImprovSession').mockRejectedValue(
+      new Error('Serial port not connected')
+    );
+    const client = await connectClient(makeDeps());
+    try {
+      await expect(
+        callTool(client, 'provision_wifi', { ssid: 'x', password: 'y' })
+      ).rejects.toThrow(/not connected/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('list_environments groups PlatformIO ELF variants per environment and lists IDF builds', async () => {
+    const pioSpy = vi.spyOn(pioIntegration, 'findPioEnvironments').mockResolvedValue([
+      { environmentName: 'esp32dev', name: 'esp32dev', elfPath: '/a/firmware.elf', targetArch: 'xtensa' },
+      { environmentName: 'esp32dev', name: 'esp32dev (debug)', elfPath: '/a/debug.elf', targetArch: 'xtensa' },
+      { environmentName: 'c3', name: 'c3', elfPath: '/c3/firmware.elf', targetArch: 'riscv32' },
+    ]);
+    const idfSpy = vi.spyOn(espIdfIntegration, 'findEspIdfBuilds').mockResolvedValue([
+      { name: 'app', elfPath: '/ws/build/app.elf', targetArch: 'riscv32' },
+    ]);
+    const client = await connectClient(makeDeps({ getWorkspaceFolder: () => '/ws' }));
+    try {
+      const result = await callTool(client, 'list_environments');
+      expect(result.pio).toEqual([
+        { name: 'esp32dev', elfPaths: ['/a/firmware.elf', '/a/debug.elf'], targetArch: 'xtensa' },
+        { name: 'c3', elfPaths: ['/c3/firmware.elf'], targetArch: 'riscv32' },
+      ]);
+      expect(result.idf).toEqual([{ name: 'app', elfPath: '/ws/build/app.elf', targetArch: 'riscv32' }]);
+      expect(pioSpy).toHaveBeenCalledWith('/ws');
+      expect(idfSpy).toHaveBeenCalledWith('/ws');
+    } finally {
+      pioSpy.mockRestore();
+      idfSpy.mockRestore();
+    }
+  });
+
+  it('upload_firmware returns upload errors as tool errors', async () => {
+    const runUpload = vi.fn(async () => {
+      throw new Error('An upload is already in progress');
+    });
+    const client = await connectClient(makeDeps({ runUpload }));
+    await expect(callTool(client, 'upload_firmware')).rejects.toThrow(/already in progress/);
   });
 
   it('list_environments errors without a workspace folder', async () => {

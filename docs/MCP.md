@@ -19,12 +19,59 @@ state with the webview. Agent and human see the same session.
 | Area | State |
 | --- | --- |
 | Transport (streamable HTTP, localhost, stateless) | ✅ implemented |
+| stdio bridge — agent starts the server on demand | ✅ implemented, unit/integration-tested |
 | Serial tools (connect/disconnect/read/send/reset/status) | ✅ verified on ESP32-C6 hardware (Tasmota) |
 | Crash tools (list_crashes/decode_crash) | ✅ implemented, unit-tested; hardware crash detection verified on ESP32-C6/Tasmota; decoding needs a matching ELF |
 | upload_firmware (PlatformIO / ESP-IDF and prebuilt merged images) | ✅ MCP flash verified on ESP32-C6; hash verified and Tasmota boot confirmed |
 | Authentication | none — endpoint is bound to 127.0.0.1 and **off by default** |
 
 ## Installation
+
+There are two ways to connect an agent:
+
+- **A. stdio bridge (recommended)** — the agent starts the server itself when
+  it needs it. Nothing runs until then.
+- **B. Direct HTTP** — the server runs whenever VS Code is open.
+
+### A. stdio bridge — agent starts the server
+
+1. Run `ESP Decoder: Copy MCP Bridge Command` and paste the command in your
+   project directory, e.g.:
+
+   ```sh
+   claude mcp add esp-decoder -- node ~/.esp-decoder/mcp-bridge.js
+   ```
+
+   The extension keeps `~/.esp-decoder/mcp-bridge.js` up to date (a stable
+   path that survives extension updates). Requires Node.js 18+ on `PATH`.
+
+2. When the agent first uses a tool, the bridge looks for the server of its
+   project (the agent's working directory or a parent folder). If none is
+   running, it asks VS Code to start one:
+   - every ESP Decoder window watches `~/.esp-decoder/mcp/requests/`; the
+     window that has the project open shows *"An AI agent wants to start the
+     ESP Decoder MCP server…"* with **Allow** / **Always Allow** / **Deny**
+     (`esp-decoder.mcp.agentStart`: `ask` · `always` · `never`);
+   - if no window claims the request within ~4 s (VS Code closed, or the
+     project open in no window), the bridge opens
+     `vscode://jason2866.esp-decoder/startMcp?workspace=…`; the extension then
+     offers to open the project folder, and that window handles the request.
+
+   The bridge waits up to 120 s (confirmation included), then forwards the
+   call. A server started this way runs until the window closes or
+   `esp-decoder.mcp.enabled` is switched off.
+
+   Bridge options: `--scheme <vscode-insiders|cursor|…>` (editor to wake;
+   the copy command adds it automatically), `--timeout <sec>`,
+   `--port <n>` (skip discovery, talk to a fixed port), `--no-auto-start`.
+
+3. Running servers advertise themselves in `~/.esp-decoder/mcp/servers/`
+   (workspace, port, pid). Multiple VS Code windows each get their own
+   server; the bridge picks the one for its project. If
+   `esp-decoder.mcp.port` is already taken by another window, an
+   agent-started server falls back to a free port automatically.
+
+### B. Direct HTTP
 
 1. Enable the server (User or Workspace settings):
 
@@ -55,7 +102,7 @@ state with the webview. Agent and human see the same session.
 | `list_ports` | — | available serial ports (Bluetooth filtered out) |
 | `connect` | `port?`, `baudRate?` | connects; auto-selects when exactly one port exists |
 | `disconnect` | — | closes the port |
-| `get_status` | — | connection, port, baud, ELF path, arch, crash count, latest log cursor |
+| `get_status` | — | connection, port, baud, `uploadInProgress`, ELF path, arch, crash count, latest log cursor |
 | `read_serial` | `after_cursor?`, `max_lines?` (≤1000) | new lines + `next_cursor` + `dropped` flag, ANSI stripped |
 | `send_serial` | `data`, `append_newline?` | sends text to the device |
 | `hard_reset` | — | reboots the board via RTS toggle |
@@ -90,12 +137,23 @@ workspace as `firmwarePath`; the file must be inside the open workspace and is
 written at offset `0x0` with esptool. Choose either `environment` or
 `firmwarePath`.
 
+**During an upload** — while any firmware upload runs (started via
+`upload_firmware` or from pioarduino), every tool that touches the serial
+port is refused: `connect`, `disconnect`, `send_serial`, `hard_reset`,
+`provision_wifi` and a second `upload_firmware`. Read-only tools keep working.
+Poll `get_status.uploadInProgress` until it is `false`; the port is
+reconnected automatically by then.
+
 ## Security
 
 - Bound to `127.0.0.1` only; DNS-rebinding protection on.
 - No authentication: any local process can call the endpoint. That is why
   `esp-decoder.mcp.enabled` defaults to `false` — enable it only on machines
   where local processes are trusted.
+- Agent start requests need your confirmation by default
+  (`esp-decoder.mcp.agentStart: ask`). The `startMcp` URI only acts on a
+  pending request written by the bridge, so a bare link cannot start the
+  server or open folders.
 - `upload_firmware` and `send_serial` act on real hardware; agents should
   treat them as destructive.
 

@@ -24,9 +24,11 @@ npm run package        # build .vsix via vsce
 
 ## Build architecture
 
-`esbuild.js` produces **two bundles**:
+`esbuild.js` produces **four bundles**:
 1. `src/extension.ts` → `dist/extension.js` (CJS, Node platform; `vscode`, `serialport`, `@serialport/bindings-cpp` external)
 2. `src/ansiParser.ts` → `dist/ansiParser.js` (IIFE, browser, global `AnsiParser`) — same source used in both the extension host and the webview ("single source of truth" for ANSI parsing)
+3. `src/panic/gdbStubMain.js` → `dist/gdbStubMain.js` (GDB panic stub, spawned by GDB)
+4. `src/mcpBridgeMain.ts` → `dist/mcpBridge.js` (standalone stdio MCP bridge spawned by AI agents; must not import `vscode`)
 
 `serialport` native bindings are overridden to `@jason2866/serialport-bindings-cpp` (see `overrides` in package.json).
 
@@ -41,6 +43,7 @@ npm run package        # build .vsix via vsce
 - `pioIntegration.ts` / `espIdfIntegration.ts` — ELF + toolchain auto-detection from `.pio/build/` (parses `platformio.ini`, uses `pioarduino-node-helpers`) and ESP-IDF `build/` (parses `sdkconfig`, CMakeLists).
 - `chipTargets.ts` — chip → GDB target/arch mapping shared by both integrations.
 - `mcpServer.ts` / `mcpUpload.ts` — opt-in MCP server (`esp-decoder.mcp.enabled`, streamable HTTP on `127.0.0.1:<mcp.port>/mcp`, stateless per-POST transport) exposing serial/crash/upload tools to AI agents. Reads the panel's buffers via the narrow `MonitorDataSource` interface; uploads run as a `CustomExecution` VS Code task bracketed by `releasePort()`/`reacquirePort()`.
+- `mcpBridge.ts` / `mcpBridgeMain.ts` / `mcpDiscovery.ts` / `mcpAgentStart.ts` — lets an agent start the MCP server: the stdio bridge proxies to the HTTP endpoint, finds it via discovery files in `~/.esp-decoder/mcp/servers/`, and otherwise writes a start request (`~/.esp-decoder/mcp/requests/`) that each window's `AgentStartHandler` polls (confirm per `esp-decoder.mcp.agentStart`), falling back to the `vscode://jason2866.esp-decoder/startMcp` URI handler. The extension copies the bridge to the stable path `~/.esp-decoder/mcp-bridge.js`.
 
 ## Conventions
 

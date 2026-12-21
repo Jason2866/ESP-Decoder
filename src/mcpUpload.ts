@@ -65,14 +65,19 @@ function findEsptoolBinary(): string {
 
 /** Resolve the installed esptool version before releasing the serial port. */
 function findEsptoolVersion(command: string): { major: number; version: string } {
-  const result = spawnSync(command, ['--version'], { encoding: 'utf8', timeout: 5000 });
-  const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
-  const match = output.match(/\bv?(\d+)\.(\d+)(?:\.(\d+))?/i);
-  if (result.error || result.status !== 0 || !match) {
-    const detail = result.error?.message ?? (output.trim() || `exit code ${result.status}`);
-    throw new Error(`Could not determine esptool version before upload: ${detail}`);
+  // `esptool version` is the subcommand in current esptool releases; fall back to
+  // `--version` for builds that only understand the flag.
+  let detail = '';
+  for (const args of [['version'], ['--version']]) {
+    const result = spawnSync(command, args, { encoding: 'utf8', timeout: 5000 });
+    const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+    const match = output.match(/\bv?(\d+)\.(\d+)(?:\.(\d+))?/i);
+    if (!result.error && result.status === 0 && match) {
+      return { major: Number(match[1]), version: match[0] };
+    }
+    detail ||= result.error?.message ?? (output.trim() || `exit code ${result.status}`);
   }
-  return { major: Number(match[1]), version: match[0] };
+  throw new Error(`Could not determine esptool version before upload: ${detail}`);
 }
 
 /** Resolve an in-workspace merged image for direct esptool flashing. */

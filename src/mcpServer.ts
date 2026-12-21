@@ -74,6 +74,15 @@ function crashSummary(event: CrashEvent, useDecoded = true): string {
   );
 }
 
+const UPLOAD_LOCK_MESSAGE = 'a firmware upload owns the serial port — wait until it finishes';
+
+/** Refuse serial-port actions while an upload owns the port. */
+function assertNoUpload(serial: SerialPortManager, action: string): void {
+  if (serial.uploadInProgress) {
+    throw new Error(`Cannot ${action} while ${UPLOAD_LOCK_MESSAGE}`);
+  }
+}
+
 /** Build a fresh MCP server wired to the live extension state. */
 export function buildMcpServer(deps: McpServerDeps): McpServer {
   const server = new McpServer({ name: 'esp-decoder', version: '0.1.0' });
@@ -100,9 +109,7 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
       },
     },
     async ({ port, baudRate }) => {
-      if (serial.uploadInProgress) {
-        throw new Error('Cannot connect while a firmware upload owns the serial port');
-      }
+      assertNoUpload(serial, 'connect');
       if (port) {
         if (!serial.setPort(port)) {
           throw new Error(`Invalid port path: '${port}'`);
@@ -122,9 +129,7 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
       if (baudRate !== undefined && !serial.setBaudRate(baudRate)) {
         throw new Error(`Invalid baud rate: ${baudRate}`);
       }
-      if (serial.uploadInProgress) {
-        throw new Error('Cannot connect while a firmware upload owns the serial port');
-      }
+      assertNoUpload(serial, 'connect');
       const connected = await serial.connect();
       if (!connected) {
         throw new Error(
@@ -143,6 +148,7 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
     'disconnect',
     { description: 'Disconnect the serial port.' },
     async () => {
+      assertNoUpload(serial, 'disconnect');
       await serial.disconnect();
       return jsonResult({ connected: false });
     }
@@ -152,7 +158,7 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
     'get_status',
     {
       description:
-        'Get monitor status: connection state, port, baud rate, configured ELF/architecture, crash count, and the latest serial log cursor.',
+        'Get monitor status: connection state, port, baud rate, whether a firmware upload is running (serial actions are refused until it finishes), configured ELF/architecture, crash count, and the latest serial log cursor.',
       annotations: { readOnlyHint: true },
     },
     async () => {
@@ -162,6 +168,7 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
         port: serial.selectedPath,
         baudRate: serial.baudRate,
         isReconnecting: serial.isReconnecting,
+        uploadInProgress: serial.uploadInProgress,
         elfPath: config.elfPath,
         targetArch: config.targetArch,
         crashCount: data.getCrashEvents().length,
@@ -211,6 +218,7 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
       },
     },
     async ({ data: text, append_newline }) => {
+      assertNoUpload(serial, 'send serial data');
       await serial.sendData(append_newline ? `${text}\n` : text);
       return jsonResult({ sent: true });
     }
@@ -223,6 +231,7 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
       annotations: { destructiveHint: true },
     },
     async () => {
+      assertNoUpload(serial, 'reset the board');
       await serial.hardReset();
       return jsonResult({ reset: true });
     }
@@ -240,6 +249,7 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
       annotations: { destructiveHint: true },
     },
     async ({ ssid, password }) => {
+      assertNoUpload(serial, 'provision WiFi');
       const timeoutMs = vscode.workspace
         .getConfiguration('esp-decoder')
         .get<number>('improv.timeout', 30000);
@@ -395,8 +405,10 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
       },
       annotations: { destructiveHint: true },
     },
-    async ({ environment, firmwarePath }) =>
-      jsonResult(await deps.runUpload(environment, firmwarePath))
+    async ({ environment, firmwarePath }) => {
+      assertNoUpload(serial, 'start another upload');
+      return jsonResult(await deps.runUpload(environment, firmwarePath));
+    }
   );
 
   server.registerTool(
@@ -454,7 +466,7 @@ export class EspDecoderMcpHttpServer implements vscode.Disposable {
       return;
     }
     const server = http.createServer((req, res) => {
-      void this.handleRequest(req, res, port);
+      void this.handleRequest(req, res, this.port);
     });
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
@@ -463,7 +475,9 @@ export class EspDecoderMcpHttpServer implements vscode.Disposable {
         resolve();
       });
     });
-    this.port = port;
+    // Use the port actually bound (differs from `port` when 0 was requested).
+    const address = server.address();
+    this.port = typeof address === 'object' && address ? address.port : port;
     this.httpServer = server;
   }
 
