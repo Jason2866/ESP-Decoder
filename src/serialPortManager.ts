@@ -34,6 +34,8 @@ export class SerialPortManager extends vscode.Disposable {
   private _hardResetChain: Promise<void> = Promise.resolve();
   private _connectGeneration = 0; // Incremented on each connect attempt
   private _uploadOwner: symbol | null = null;
+  /** Uploads run by other tools (pioarduino) — gate MCP actions only. */
+  private readonly _externalUploads = new Set<symbol>();
 
   // Identity of the currently/last connected device — used to match the same
   // physical board when it re-enumerates (e.g. native USB-CDC after reset).
@@ -110,13 +112,33 @@ export class SerialPortManager extends vscode.Disposable {
     return this._connectionIdentity;
   }
 
+  /** True while any firmware upload (MCP or external, e.g. pioarduino) is running. */
   get uploadInProgress(): boolean {
-    return this._uploadOwner !== null;
+    return this._uploadOwner !== null || this._externalUploads.size > 0;
+  }
+
+  /**
+   * Mark an upload run by another tool (e.g. pioarduino). Unlike
+   * {@link acquireUploadOwnership} this does not block {@link connect} — the
+   * extension still reacquires the port itself — but it makes
+   * {@link uploadInProgress} true so MCP tools refuse to touch the port.
+   * Expires after `maxDurationMs` in case the end event never arrives.
+   * Returns an idempotent release function.
+   */
+  beginExternalUpload(maxDurationMs = 15 * 60_000): () => void {
+    const token = Symbol('external upload');
+    this._externalUploads.add(token);
+    const timer = setTimeout(() => this._externalUploads.delete(token), maxDurationMs);
+    timer.unref?.();
+    return () => {
+      clearTimeout(timer);
+      this._externalUploads.delete(token);
+    };
   }
 
   /** Reserve the serial port across an upload and its recovery reconnect. */
   acquireUploadOwnership(): { token: symbol; release: () => void } {
-    if (this._uploadOwner) {
+    if (this._uploadOwner || this._externalUploads.size > 0) {
       throw new Error('An upload is already in progress');
     }
     if (this._connectPromise) {

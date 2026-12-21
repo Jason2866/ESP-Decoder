@@ -36,7 +36,8 @@
     "riscv"
   ],
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onUri"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -92,6 +93,10 @@
       {
         "command": "esp-decoder.copyMcpUrl",
         "title": "ESP Decoder: Copy MCP Server URL"
+      },
+      {
+        "command": "esp-decoder.copyMcpBridgeCommand",
+        "title": "ESP Decoder: Copy MCP Bridge Command (agent can start the server)"
       }
     ],
     "taskDefinitions": [
@@ -267,6 +272,17 @@
           "maximum": 65535,
           "default": 37373,
           "description": "TCP port for the MCP server (streamable HTTP at http://127.0.0.1:<port>/mcp). Use a per-workspace override when running multiple VS Code windows."
+        },
+        "esp-decoder.mcp.agentStart": {
+          "type": "string",
+          "enum": ["ask", "always", "never"],
+          "enumDescriptions": [
+            "Ask before starting the MCP server when an AI agent requests it via the stdio bridge",
+            "Start the MCP server without asking when an AI agent requests it",
+            "Never start the MCP server on agent request"
+          ],
+          "default": "ask",
+          "description": "What to do when an AI agent asks to start the MCP server through the stdio bridge (see \"ESP Decoder: Copy MCP Bridge Command\"). A server started this way runs until the window closes."
         },
         "esp-decoder.improv.timeout": {
           "type": "integer",

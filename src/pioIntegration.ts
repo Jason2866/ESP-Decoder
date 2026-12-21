@@ -719,7 +719,8 @@ async function ensurePioCoreInitialized(): Promise<void> {
   await pioCoreInitialization;
 }
 
-function readPlatformioSections(workspaceFolder: string): Sections | undefined {
+/** platformio.ini with extra_configs merged and ${section.key} references resolved. */
+export function readPlatformioSections(workspaceFolder: string): Sections | undefined {
   const platformIniPath = path.join(workspaceFolder, 'platformio.ini');
   if (!fs.existsSync(platformIniPath)) {
     return undefined;

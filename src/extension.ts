@@ -6,7 +6,9 @@ import { EspDecoderWebviewPanel, SessionConfig } from './webviewPanel';
 import { findPioEnvironments, getPioBuildDir, selectElfFile, getMonitorBaudRate } from './pioIntegration';
 import { findEspIdfBuilds } from './espIdfIntegration';
 import { EspDecoderMcpHttpServer, McpServerDeps } from './mcpServer';
-import { runUpload } from './mcpUpload';
+import { getLastUpload, runUpload } from './mcpUpload';
+import { removeServerDiscovery, urlPort, writeServerDiscovery } from './mcpDiscovery';
+import { AgentStartHandler, bridgeRegisterCommand, installBridge } from './mcpAgentStart';
 import { chipArch, KNOWN_CHIPS } from './chipTargets';
 
 /** Shape of the public API exported by the pioarduino IDE extension. */
@@ -602,6 +604,24 @@ const INTERCEPTED_TASK_MARKER = '__espDecoderInterceptedUpload__';
 const syntheticUploadExecutions = new Set<vscode.TaskExecution>();
 
 /**
+ * Upload locks (SerialPortManager.beginExternalUpload) held for synthetic
+ * upload-only tasks, so MCP tools stay blocked until the handover finishes.
+ */
+const syntheticUploadLocks = new Map<vscode.TaskExecution, () => void>();
+
+/**
+ * Executions whose onDidEndTaskProcess handler owns the lock release. VS Code
+ * does not await that async handler before firing onDidEndTask, so the
+ * onDidEndTask fallback must leave these alone.
+ */
+const processEndHandling = new Set<vscode.TaskExecution>();
+
+function releaseSyntheticUploadLock(execution: vscode.TaskExecution): void {
+  syntheticUploadLocks.get(execution)?.();
+  syntheticUploadLocks.delete(execution);
+}
+
+/**
  * True during the brief gap between terminate() of the combined task and
  * the synthetic task execution being added to syntheticUploadExecutions.
  * Prevents pioarduino's spurious onDidUpload(exitCode != 0) from slipping
@@ -648,6 +668,25 @@ function isPioUploadAndMonitorTask(task: vscode.Task): boolean {
  * from its ProcessExecution.  Returns undefined if the task uses an
  * unsupported execution type.
  */
+/** `--upload-port <p>` / `--upload-port=<p>` of a PlatformIO task, if given. */
+function getUploadPortArg(task: vscode.Task): string | undefined {
+  const execution = task.execution;
+  if (!(execution instanceof vscode.ProcessExecution)) {
+    return undefined;
+  }
+  const args = (execution.args ?? []).map(String);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--upload-port' && args[i + 1]) {
+      return args[i + 1];
+    }
+    const match = /^--upload-port=(.+)$/.exec(args[i]);
+    if (match) {
+      return match[1];
+    }
+  }
+  return undefined;
+}
+
 function buildUploadOnlyTask(original: vscode.Task): vscode.Task | undefined {
   const execution = original.execution;
   if (!(execution instanceof vscode.ProcessExecution)) {
@@ -737,6 +776,15 @@ function subscribeToPioarduinoEvents(
       log.appendLine(
         `[ESP Decoder] Intercepting "${task.name}" — running upload only, then opening ESP Decoder monitor`,
       );
+      // Block MCP serial actions from now until the handover completes — unless
+      // the upload explicitly targets another port than the monitored one
+      // (an unspecified port is treated conservatively as ours).
+      const uploadPort = getUploadPortArg(task);
+      const otherPort =
+        uploadPort !== undefined &&
+        serial.selectedPath !== undefined &&
+        !isSameSerialPort(uploadPort, serial.selectedPath);
+      const releaseUploadLock = otherPort ? () => {} : serial.beginExternalUpload();
 
       // Register the end listener BEFORE calling terminate() to avoid a race
       // where onDidEndTask fires before we start listening.
@@ -772,10 +820,12 @@ function subscribeToPioarduinoEvents(
       try {
         const execution = await vscode.tasks.executeTask(uploadOnly);
         syntheticUploadExecutions.add(execution);
+        syntheticUploadLocks.set(execution, releaseUploadLock);
         suppressingCombinedTask = false;
       } catch (err) {
         log.appendLine(`[ESP Decoder] Failed to launch upload-only replacement task: ${err}`);
         suppressingCombinedTask = false;
+        releaseUploadLock();
       }
     }),
   );
@@ -792,27 +842,32 @@ function subscribeToPioarduinoEvents(
       log.appendLine(
         `[ESP Decoder] Intercepted upload-only task ended (exitCode=${event.exitCode})`,
       );
-
-      if (event.exitCode === 0) {
-        try {
-          await vscode.commands.executeCommand('esp-decoder.openMonitor', {
-            port: serial.selectedPath,
-            autoConnect: true,
-          });
-        } catch (err) {
-          log.appendLine(
-            `[ESP Decoder] Failed to open monitor after intercepted upload: ${err}`,
-          );
+      processEndHandling.add(event.execution);
+      try {
+        if (event.exitCode === 0) {
+          try {
+            await vscode.commands.executeCommand('esp-decoder.openMonitor', {
+              port: serial.selectedPath,
+              autoConnect: true,
+            });
+          } catch (err) {
+            log.appendLine(
+              `[ESP Decoder] Failed to open monitor after intercepted upload: ${err}`,
+            );
+          }
+        } else {
+          // Upload failed (or was cancelled): try to reacquire the port so any
+          // already-open monitor keeps working.
+          await reacquireWithRetry(serial, log);
         }
-      } else {
-        // Upload failed (or was cancelled): try to reacquire the port so any
-        // already-open monitor keeps working.
-        await reacquireWithRetry(serial, log);
-      }
 
-      // Clear suppression only after handover operations complete, so any
-      // pioarduino onDidUpload for the synthetic task is still suppressed.
-      syntheticUploadExecutions.delete(event.execution);
+        // Clear suppression only after handover operations complete, so any
+        // pioarduino onDidUpload for the synthetic task is still suppressed.
+        syntheticUploadExecutions.delete(event.execution);
+      } finally {
+        processEndHandling.delete(event.execution);
+        releaseSyntheticUploadLock(event.execution);
+      }
     }),
   );
 
@@ -821,8 +876,12 @@ function subscribeToPioarduinoEvents(
   // started).  Set.delete is a no-op for executions already removed above.
   context.subscriptions.push(
     vscode.tasks.onDidEndTask((event) => {
-      if (event.execution.task.definition?.[INTERCEPTED_TASK_MARKER]) {
+      if (
+        event.execution.task.definition?.[INTERCEPTED_TASK_MARKER] &&
+        !processEndHandling.has(event.execution)
+      ) {
         syntheticUploadExecutions.delete(event.execution);
+        releaseSyntheticUploadLock(event.execution);
       }
     }),
   );
@@ -845,6 +904,28 @@ function subscribeToPioarduinoEvents(
 
     log.appendLine('[ESP Decoder] Subscribed to pioarduino upload lifecycle events');
 
+    // Held from onWillUpload until onDidUpload has reacquired the port.
+    // One lock per upload port (key '' = port unspecified/'auto'), so
+    // overlapping uploads never lose each other's release handle.
+    const pioUploadLocks = new Map<string, () => void>();
+    const lockKey = (port: string | undefined) => (port ? normalizePortPath(port) : '');
+    /** Take the lock belonging to this upload event: same port, else the 'auto' one. */
+    const takePioUploadLock = (port: string | undefined) => {
+      let key = lockKey(port);
+      if (!pioUploadLocks.has(key)) {
+        if (pioUploadLocks.has('')) {
+          key = ''; // an 'auto' upload resolved to this port
+        } else if (!port && pioUploadLocks.size === 1) {
+          key = pioUploadLocks.keys().next().value as string; // the only upload running
+        } else {
+          return undefined; // another port's upload finished — keep ours
+        }
+      }
+      const release = pioUploadLocks.get(key);
+      pioUploadLocks.delete(key);
+      return release;
+    };
+
     context.subscriptions.push(
       api.onWillUpload((event) => {
         const { port, waitUntil } = event;
@@ -863,6 +944,10 @@ function subscribeToPioarduinoEvents(
           `[ESP Decoder] onWillUpload (port=${port ?? 'auto'}) — releasing serial port`,
         );
 
+        // Block MCP serial actions until onDidUpload has reacquired the port.
+        pioUploadLocks.get(lockKey(port))?.(); // a repeated willUpload for the same port
+        pioUploadLocks.set(lockKey(port), serial.beginExternalUpload());
+
         // Tell pioarduino to wait until we have fully released the port.
         waitUntil(serial.releasePort());
       }),
@@ -874,17 +959,24 @@ function subscribeToPioarduinoEvents(
         // terminate the combined "Upload and Monitor" task as part of the
         // early-intercept flow above.  The synthetic upload-only task
         // handles its own lifecycle via onDidEndTaskProcess.
+        const releaseUploadLock = takePioUploadLock(port);
         if (suppressingCombinedTask || syntheticUploadExecutions.size > 0) {
           log.appendLine(
             `[ESP Decoder] Ignoring onDidUpload (exitCode=${exitCode}) — intercepted upload in progress`,
           );
+          // The synthetic task holds its own lock until its handover ends.
+          releaseUploadLock?.();
           return;
         }
 
         log.appendLine(
           `[ESP Decoder] onDidUpload (port=${port ?? 'auto'}, exitCode=${exitCode}) — reacquiring serial port`,
         );
-        await reacquireWithRetry(serial, log);
+        try {
+          await reacquireWithRetry(serial, log);
+        } finally {
+          releaseUploadLock?.();
+        }
       }),
     );
   }).catch((err) => {
@@ -930,9 +1022,18 @@ function isSameSerialPort(a: string, b: string): boolean {
 }
 
 function normalizePortPath(p: string): string {
+  let resolved = p;
+  if (p.startsWith('/')) {
+    // Linux aliases such as /dev/serial/by-id/… are symlinks to /dev/ttyUSB0.
+    try {
+      resolved = fs.realpathSync(p);
+    } catch {
+      // device not present (or not a path): compare the name as given
+    }
+  }
   // macOS: /dev/cu.usbmodemXXX ↔ /dev/tty.usbmodemXXX
   // Lowercase for case-insensitive comparison (e.g. COM3 vs com3 on Windows).
-  return p.replace(/^\/dev\/cu\./, '/dev/tty.').toLowerCase();
+  return resolved.replace(/^\/dev\/cu\./, '/dev/tty.').toLowerCase();
 }
 
 function isEspIdfBuildElf(elfPath: string): boolean {
@@ -972,9 +1073,48 @@ function setupMcpServer(
 ): void {
   let mcpServer: EspDecoderMcpHttpServer | undefined;
   let startGeneration = 0;
+  /** Enabled for this window session by an agent start request (see mcpAgentStart). */
+  let agentEnabled = false;
+  let lastStartError: string | undefined;
+  /** Workspace folders whose discovery files point at our server. */
+  let advertised: string[] = [];
 
   const mcpConfig = () => vscode.workspace.getConfiguration('esp-decoder');
-  const isEnabled = () => mcpConfig().get<boolean>('mcp.enabled', false);
+  const isEnabled = () => agentEnabled || mcpConfig().get<boolean>('mcp.enabled', false);
+  /**
+   * The project the MCP tools operate on (list_environments, upload_firmware):
+   * the first workspace folder. Only this root is advertised to the bridge and
+   * matched against start requests, so an agent in another root of a
+   * multi-root window never drives (or flashes) the wrong project.
+   */
+  const servedFolders = () => {
+    const folder = getWorkspaceFolder();
+    return folder ? [folder] : [];
+  };
+
+  /** Let the stdio bridge (dist/mcpBridge.js) find this window's server. */
+  const advertise = () => {
+    unadvertise();
+    if (!mcpServer?.url) {
+      return;
+    }
+    const url = mcpServer.url;
+    const port = urlPort(url);
+    for (const workspace of servedFolders()) {
+      try {
+        writeServerDiscovery({ workspace, port, pid: process.pid, url });
+        advertised.push(workspace);
+      } catch (err) {
+        log.appendLine(`[ESP Decoder] MCP: failed to write discovery file: ${err}`);
+      }
+    }
+  };
+  const unadvertise = () => {
+    for (const workspace of advertised) {
+      removeServerDiscovery(workspace, process.pid);
+    }
+    advertised = [];
+  };
   const getPort = () => mcpConfig().get<number>('mcp.port', 37373);
   const getWorkspaceFolder = () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
@@ -983,29 +1123,61 @@ function setupMcpServer(
     data: panel,
     getWorkspaceFolder,
     log,
-    runUpload: (environment, firmwarePath) => {
+    runUpload: (environment, firmwarePath, options) => {
       const folder = getWorkspaceFolder();
       if (!folder) {
         return Promise.reject(new Error('No workspace folder open'));
       }
-      return runUpload(serial, folder, environment, firmwarePath, log);
+      return runUpload(serial, folder, environment, firmwarePath, log, options);
     },
+    getLastUpload,
   };
 
-  const start = async () => {
+  /**
+   * @param ephemeralFallback when the configured port is taken, listen on a
+   *   free port instead — used for agent starts, where the stdio bridge finds
+   *   the port through the discovery file (several windows can coexist).
+   */
+  let starting: Promise<void> | undefined;
+  /** Start the server, or join a startup already in flight (activation vs. agent request). */
+  const start = (ephemeralFallback = false): Promise<void> => {
     if (mcpServer || !isEnabled()) {
-      return;
+      return Promise.resolve();
     }
+    if (!starting) {
+      const attempt = doStart(ephemeralFallback).finally(() => {
+        if (starting === attempt) {
+          starting = undefined;
+        }
+      });
+      starting = attempt;
+    }
+    return starting;
+  };
+
+  const doStart = async (ephemeralFallback: boolean) => {
     const generation = ++startGeneration;
     const port = getPort();
-    const server = new EspDecoderMcpHttpServer(deps);
+    lastStartError = undefined;
+    let server = new EspDecoderMcpHttpServer(deps);
     try {
-      await server.start(port);
+      try {
+        await server.start(port);
+      } catch (err) {
+        if (!ephemeralFallback || (err as NodeJS.ErrnoException)?.code !== 'EADDRINUSE') {
+          throw err;
+        }
+        server.dispose();
+        server = new EspDecoderMcpHttpServer(deps);
+        await server.start(0);
+        log.appendLine(`[ESP Decoder] MCP: port ${port} is in use — using a free port for the agent bridge`);
+      }
       if (generation !== startGeneration || !isEnabled() || getPort() !== port) {
         server.dispose();
         return;
       }
       mcpServer = server;
+      advertise();
       log.appendLine(`[ESP Decoder] MCP server listening at ${server.url}`);
       log.appendLine(
         `[ESP Decoder] Add to Claude Code: claude mcp add --transport http esp-decoder ${server.url}`
@@ -1021,6 +1193,7 @@ function setupMcpServer(
         : err instanceof Error
           ? err.message
           : String(err);
+      lastStartError = msg;
       log.appendLine(`[ESP Decoder] MCP server failed to start: ${msg}`);
       vscode.window.showWarningMessage(`ESP Decoder: MCP server failed to start: ${msg}`);
     }
@@ -1028,20 +1201,48 @@ function setupMcpServer(
 
   const stop = () => {
     startGeneration++;
+    // A startup still in flight is now stale (generation check); don't let
+    // later start() calls join it.
+    starting = undefined;
+    unadvertise();
     mcpServer?.dispose();
     mcpServer = undefined;
   };
 
+  const agentStart = new AgentStartHandler({
+    log,
+    getWorkspaceFolders: servedFolders,
+    startForAgent: async () => {
+      agentEnabled = true;
+      await start(true);
+      if (!mcpServer) {
+        // A joined activation startup has no free-port fallback: retry with it.
+        await start(true);
+      }
+      return mcpServer ? undefined : (lastStartError ?? 'server did not start');
+    },
+  });
+  const bridgePath = installBridge(context.extensionPath);
+
   if (isEnabled()) {
     void start();
   }
+  // After the activation start, so a pending request joins that startup.
+  agentStart.start();
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('esp-decoder.mcp')) {
+      const enabledChanged = e.affectsConfiguration('esp-decoder.mcp.enabled');
+      if (enabledChanged || e.affectsConfiguration('esp-decoder.mcp.port')) {
+        if (enabledChanged && !mcpConfig().get<boolean>('mcp.enabled', false)) {
+          // Explicitly switched off: also end an agent-started session.
+          agentEnabled = false;
+        }
         stop();
         if (isEnabled()) {
-          void start();
+          // An agent-started session keeps its free-port fallback: without it a
+          // port held by another window would leave this one with no server.
+          void start(agentEnabled);
         }
       }
     }),
@@ -1053,6 +1254,21 @@ function setupMcpServer(
         : 'Note: enable "esp-decoder.mcp.enabled" to start the server.';
       vscode.window.showInformationMessage(`ESP Decoder MCP URL copied. ${hint}`);
     }),
+    vscode.commands.registerCommand('esp-decoder.copyMcpBridgeCommand', async () => {
+      const installed = bridgePath ?? installBridge(context.extensionPath);
+      if (!installed) {
+        vscode.window.showErrorMessage('ESP Decoder: could not install the MCP bridge script.');
+        return;
+      }
+      const command = bridgeRegisterCommand(installed, vscode.env.uriScheme);
+      await vscode.env.clipboard.writeText(command);
+      vscode.window.showInformationMessage(
+        `ESP Decoder: copied "${command}". Run it in your project directory — the agent can then start the MCP server itself.`
+      );
+    }),
+    vscode.window.registerUriHandler({ handleUri: (uri) => agentStart.handleUri(uri) }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => advertise()),
+    agentStart,
     new vscode.Disposable(stop)
   );
 }

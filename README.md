@@ -57,6 +57,7 @@ message) if the firmware does not speak Improv.
 | `ESP Decoder: Select ELF File` | Choose ELF file for decoding |
 | `ESP Decoder: Clear Output` | Clear serial and crash data |
 | `ESP Decoder: Copy MCP Server URL` | Copy the MCP endpoint URL for AI agents |
+| `ESP Decoder: Copy MCP Bridge Command (agent can start the server)` | Copy the `claude mcp add` command for the stdio bridge, which lets an agent start the MCP server itself |
 
 ## Settings
 
@@ -74,6 +75,7 @@ message) if the firmware does not speak Improv.
 | `esp-decoder.logDirectory` | `logs` | Directory for Log2File output (relative to workspace by default) |
 | `esp-decoder.mcp.enabled` | `false` | Run a localhost MCP server so AI agents can drive the monitor |
 | `esp-decoder.mcp.port` | `37373` | TCP port for the MCP server |
+| `esp-decoder.mcp.agentStart` | `ask` | When an agent asks to start the MCP server via the stdio bridge: `ask`, `always` or `never` |
 | `esp-decoder.improv.timeout` | `30000` | Per-command timeout (ms) for Improv-WiFi provisioning |
 
 ## MCP Server (AI Agent Integration)
@@ -85,7 +87,17 @@ the monitor: connect/disconnect the serial port, tail the log, upload
 firmware, and decode detected crashes — while the webview keeps displaying the
 same stream.
 
-Register with Claude Code:
+Register with Claude Code — either let the agent start the server on demand
+through the bundled stdio bridge (run `ESP Decoder: Copy MCP Bridge Command`
+for the exact command):
+
+```sh
+claude mcp add esp-decoder -- node ~/.esp-decoder/mcp-bridge.js
+```
+
+The bridge finds the VS Code window that has the agent's project open and
+asks you to confirm the start (`esp-decoder.mcp.agentStart`). Or enable
+`esp-decoder.mcp.enabled` and connect over HTTP directly:
 
 ```sh
 claude mcp add --transport http esp-decoder http://127.0.0.1:37373/mcp
@@ -95,8 +107,10 @@ Available tools: `list_ports`, `connect`, `disconnect`, `get_status`,
 `read_serial` (cursor-based log tailing), `send_serial`, `hard_reset`,
 `provision_wifi` (Improv-WiFi serial provisioning), `list_crashes`,
 `decode_crash`, `upload_firmware` (runs `pio run -t upload` or
-`idf.py flash` as a VS Code task, releasing/reacquiring the serial port
-around the flash), and `list_environments`.
+`idf.py flash` as a VS Code task, or flashes a prebuilt image with esptool,
+releasing/reacquiring the serial port around the flash; optional `baudRate`
+for images and `idf.py`),
+and `list_environments`.
 
 See [docs/MCP.md](docs/MCP.md) for full documentation and
 [skills/esp-decoder-mcp/](skills/esp-decoder-mcp/SKILL.md) for a ready-made

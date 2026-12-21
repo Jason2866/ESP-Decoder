@@ -50,18 +50,35 @@ async function main() {
     logLevel: 'info',
   });
 
+  // stdio ⇄ HTTP MCP bridge spawned by AI agents (plain node, no vscode).
+  const ctxBridge = await esbuild.context({
+    entryPoints: ['src/mcpBridgeMain.ts'],
+    bundle: true,
+    format: 'cjs',
+    minify: production,
+    sourcemap: false,
+    platform: 'node',
+    target: 'node18',
+    outfile: 'dist/mcpBridge.js',
+    banner: { js: '#!/usr/bin/env node' },
+    logLevel: 'info',
+  });
+
   if (watch) {
     await ctx.watch();
     await ctxAnsi.watch();
     await ctxStub.watch();
+    await ctxBridge.watch();
     console.log('Watching for changes...');
   } else {
     await ctxAnsi.rebuild(); // build first so dist/ansiParser.js exists at runtime
     await ctxStub.rebuild();
+    await ctxBridge.rebuild();
     await ctx.rebuild();
     await ctx.dispose();
     await ctxAnsi.dispose();
     await ctxStub.dispose();
+    await ctxBridge.dispose();
   }
 }
 
