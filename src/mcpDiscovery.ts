@@ -28,16 +28,22 @@ export interface StartRequest {
   /** Agent working directory; a window accepts it when it lies inside one of its folders. */
   workspace: string;
   requestedAt: number;
-  /** Bridge process id. */
+  /** Bridge process id — together with `workspace` it names the request file. */
   pid: number;
+  /** When the bridge stops waiting (defaults to requestedAt + START_REQUEST_MAX_AGE_MS). */
+  expiresAt?: number;
   /** Set by the window that claimed the request; absent = pending. */
   status?: StartRequestStatus;
+  /** Extension host pid that claimed the request (prompting/starting). */
+  claimedBy?: number;
   /** Reason when status is 'failed'. */
   error?: string;
 }
 
-/** Start requests older than this are ignored (the bridge has given up). */
+/** Default lifetime of a start request when it carries no `expiresAt`. */
 export const START_REQUEST_MAX_AGE_MS = 5 * 60_000;
+/** Upper bound for a bridge's startup wait (and thus a request's lifetime). */
+export const START_REQUEST_MAX_LIFETIME_MS = 60 * 60_000;
 
 export const EXTENSION_ID = 'jason2866.esp-decoder';
 export const START_MCP_URI_PATH = '/startMcp';
@@ -79,7 +85,11 @@ function realpathOfExistingPrefix(p: string): string {
 /** Normalize a workspace path for comparison (case-insensitive on macOS/Windows). */
 export function normalizeWorkspacePath(p: string, platform: NodeJS.Platform = process.platform): string {
   let resolved = realpathOfExistingPrefix(path.resolve(p));
-  if (resolved.length > 1 && (resolved.endsWith('/') || resolved.endsWith('\\'))) {
+  // Strip a trailing separator, but never from a root ('/' or 'C:\\').
+  while (
+    resolved !== path.parse(resolved).root &&
+    (resolved.endsWith('/') || resolved.endsWith('\\'))
+  ) {
     resolved = resolved.slice(0, -1);
   }
   return platform === 'darwin' || platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -196,60 +206,121 @@ export function findServerDiscovery(
 // Start requests (written by the bridge)
 // ---------------------------------------------------------------------------
 
-export function startRequestFile(workspace: string, home?: string): string {
-  return path.join(requestsDir(home), `${workspaceKey(workspace)}.json`);
+/** Identifies one bridge's request. */
+export type StartRequestOwner = Pick<StartRequest, 'workspace' | 'pid' | 'requestedAt'>;
+
+/**
+ * One file per bridge process (`<workspace-key>-<pid>.json`), so concurrent
+ * bridges for the same project never overwrite each other's request.
+ */
+export function startRequestFile(owner: Pick<StartRequest, 'workspace' | 'pid'>, home?: string): string {
+  return path.join(requestsDir(home), `${workspaceKey(owner.workspace)}-${owner.pid}.json`);
 }
 
 export function writeStartRequest(request: StartRequest, home?: string): void {
-  writeJsonAtomic(startRequestFile(request.workspace, home), request);
+  writeJsonAtomic(startRequestFile(request, home), request);
 }
 
-/** Read a pending, still-fresh request for this workspace. */
+function isFresh(request: StartRequest, now: number): boolean {
+  const expiresAt = typeof request.expiresAt === 'number'
+    ? Math.min(request.expiresAt, request.requestedAt + START_REQUEST_MAX_LIFETIME_MS)
+    : request.requestedAt + START_REQUEST_MAX_AGE_MS;
+  return now <= expiresAt && request.requestedAt <= now + 60_000;
+}
+
+function isValidRequest(request: StartRequest | undefined): request is StartRequest {
+  return (
+    !!request &&
+    typeof request.workspace === 'string' &&
+    typeof request.requestedAt === 'number' &&
+    typeof request.pid === 'number'
+  );
+}
+
+function isOwnedBy(request: StartRequest, owner: StartRequestOwner): boolean {
+  return (
+    request.pid === owner.pid &&
+    request.requestedAt === owner.requestedAt &&
+    sameWorkspace(request.workspace, owner.workspace)
+  );
+}
+
+/** Read the caller's own request if it is still fresh. */
 export function readStartRequest(
-  workspace: string,
+  owner: StartRequestOwner,
   home?: string,
   now = Date.now()
 ): StartRequest | undefined {
-  const request = readJson<StartRequest>(startRequestFile(workspace, home));
-  if (
-    !request ||
-    typeof request.requestedAt !== 'number' ||
-    !sameWorkspace(request.workspace, workspace) ||
-    now - request.requestedAt > START_REQUEST_MAX_AGE_MS ||
-    request.requestedAt > now + 60_000
-  ) {
-    return undefined;
-  }
-  return request;
+  const request = readJson<StartRequest>(startRequestFile(owner, home));
+  return isValidRequest(request) && isOwnedBy(request, owner) && isFresh(request, now) ? request : undefined;
 }
 
-/** Identifies one bridge's request (several bridges may share a workspace file). */
-export type StartRequestOwner = Pick<StartRequest, 'pid' | 'requestedAt'>;
-
-function isOwnedBy(request: StartRequest, owner: StartRequestOwner): boolean {
-  return request.pid === owner.pid && request.requestedAt === owner.requestedAt;
-}
-
-/** Remove the request; with `owner`, only if it still belongs to that bridge. */
-export function removeStartRequest(workspace: string, home?: string, owner?: StartRequestOwner): void {
-  removeIf<StartRequest>(startRequestFile(workspace, home), (r) => !owner || isOwnedBy(r, owner));
+/** Remove the caller's own request (no-op if it was already replaced or removed). */
+export function removeStartRequest(owner: StartRequestOwner, home?: string): void {
+  removeIf<StartRequest>(startRequestFile(owner, home), (r) => isValidRequest(r) && isOwnedBy(r, owner));
 }
 
 /**
- * Update a request only if the file still holds that same request — another
- * bridge may have replaced it meanwhile. Returns whether it was written.
+ * Update a request if its file still holds that same request. Returns whether
+ * it was written. Only the extension updates and only the owning bridge
+ * removes, so the remaining race is a bridge giving up concurrently — the
+ * rewritten file then belongs to a dead pid or is expired and is swept by
+ * {@link listStartRequests}.
  */
 export function updateStartRequest(
-  request: StartRequest,
-  patch: Partial<Pick<StartRequest, 'status' | 'error'>>,
+  request: StartRequestOwner,
+  patch: Partial<Pick<StartRequest, 'status' | 'error' | 'claimedBy'>>,
   home?: string
 ): boolean {
-  const current = readJson<StartRequest>(startRequestFile(request.workspace, home));
-  if (!current || !isOwnedBy(current, request)) {
+  const current = readJson<StartRequest>(startRequestFile(request, home));
+  if (!isValidRequest(current) || !isOwnedBy(current, request)) {
     return false;
   }
   writeStartRequest({ ...current, ...patch }, home);
   return true;
+}
+
+/** True while a live window is handling the request (prompt open or starting). */
+export function isClaimedByLiveHost(request: StartRequest): boolean {
+  return (
+    (request.status === 'prompting' || request.status === 'starting') &&
+    request.claimedBy !== undefined &&
+    isProcessAlive(request.claimedBy)
+  );
+}
+
+/**
+ * All fresh requests of live bridges (any workspace). Expired requests and
+ * those of exited bridges are deleted on the way.
+ */
+export function listStartRequests(home?: string, now = Date.now()): StartRequest[] {
+  const dir = requestsDir(home);
+  let files: string[];
+  try {
+    files = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
+  } catch {
+    return [];
+  }
+  const requests: StartRequest[] = [];
+  for (const file of files) {
+    const full = path.join(dir, file);
+    const request = readJson<StartRequest>(full);
+    if (!isValidRequest(request)) {
+      continue; // possibly mid-write by another process; never delete blindly
+    }
+    if (!isFresh(request, now) || !isProcessAlive(request.pid)) {
+      removeIf<StartRequest>(full, (r) => isValidRequest(r) && isOwnedBy(r, request));
+      continue;
+    }
+    requests.push(request);
+  }
+  return requests;
+}
+
+/** Port of an http(s) URL, honouring the protocol default when omitted. */
+export function urlPort(url: string): number {
+  const u = new URL(url);
+  return u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
 }
 
 /** vscode://jason2866.esp-decoder/startMcp?workspace=… (scheme: vscode, vscode-insiders, cursor, …). */
@@ -266,25 +337,4 @@ export function isInsideWorkspace(child: string, folder: string): boolean {
   }
   const rel = path.relative(f, c);
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-}
-
-/** All fresh start requests (any workspace). */
-export function listStartRequests(home?: string, now = Date.now()): StartRequest[] {
-  let files: string[];
-  try {
-    files = fs.readdirSync(requestsDir(home)).filter((f) => f.endsWith('.json'));
-  } catch {
-    return [];
-  }
-  const requests: StartRequest[] = [];
-  for (const file of files) {
-    const request = readJson<StartRequest>(path.join(requestsDir(home), file));
-    if (request && typeof request.workspace === 'string') {
-      const fresh = readStartRequest(request.workspace, home, now);
-      if (fresh) {
-        requests.push(fresh);
-      }
-    }
-  }
-  return requests;
 }

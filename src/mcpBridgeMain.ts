@@ -16,6 +16,7 @@
 import { spawn } from 'child_process';
 import * as path from 'path';
 import { McpBridge, tcpReachable, type BridgeOptions } from './mcpBridge';
+import { START_REQUEST_MAX_LIFETIME_MS } from './mcpDiscovery';
 
 export function parseBridgeArgs(argv: string[], env: NodeJS.ProcessEnv, cwd: string): BridgeOptions {
   const options: BridgeOptions = {
@@ -63,8 +64,8 @@ export function parseBridgeArgs(argv: string[], env: NodeJS.ProcessEnv, cwd: str
   if (!/^[a-z][a-z0-9+.-]*$/i.test(options.scheme)) {
     throw new Error(`Invalid URI scheme: ${options.scheme}`);
   }
-  if (!(options.startTimeoutMs > 0)) {
-    throw new Error('Invalid timeout');
+  if (!(options.startTimeoutMs > 0) || options.startTimeoutMs > START_REQUEST_MAX_LIFETIME_MS) {
+    throw new Error(`Invalid timeout (1–${START_REQUEST_MAX_LIFETIME_MS / 1000} s)`);
   }
   return options;
 }

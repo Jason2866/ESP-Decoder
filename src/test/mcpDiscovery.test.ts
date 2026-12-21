@@ -20,6 +20,10 @@ import {
   serversDir,
   startMcpUri,
   START_REQUEST_MAX_AGE_MS,
+  START_REQUEST_MAX_LIFETIME_MS,
+  isClaimedByLiveHost,
+  requestsDir,
+  urlPort,
   updateStartRequest,
   workspaceKey,
   writeServerDiscovery,
@@ -56,6 +60,14 @@ describe('workspace paths', () => {
     fs.symlinkSync(ws, link, 'junction');
     expect(sameWorkspace(link, ws)).toBe(true);
     expect(workspaceKey(link)).toBe(workspaceKey(ws));
+  });
+
+  it('keeps the separator of a root path', () => {
+    expect(normalizeWorkspacePath('/', 'linux')).toBe('/');
+    if (process.platform === 'win32') {
+      expect(normalizeWorkspacePath('C:\\')).toBe('c:\\');
+      expect(isInsideWorkspace('C:\\project', 'C:\\')).toBe(true);
+    }
   });
 
   it('detects paths inside a workspace folder', () => {
@@ -120,47 +132,89 @@ describe('server discovery', () => {
 });
 
 describe('start requests', () => {
+  const live = process.pid;
+  const otherLive = process.ppid;
+  const dead = 2 ** 30;
+
   it('round-trips, expires and can be removed', () => {
     const now = 1_000_000;
-    writeStartRequest({ workspace: ws, requestedAt: now, pid: 1 }, home);
-    expect(readStartRequest(ws, home, now + 1000)).toMatchObject({ workspace: ws, pid: 1 });
-    expect(readStartRequest(ws, home, now + START_REQUEST_MAX_AGE_MS + 1)).toBeUndefined();
+    const owner = { workspace: ws, requestedAt: now, pid: live };
+    writeStartRequest(owner, home);
+    expect(readStartRequest(owner, home, now + 1000)).toMatchObject({ workspace: ws, pid: live });
+    expect(readStartRequest(owner, home, now + START_REQUEST_MAX_AGE_MS + 1)).toBeUndefined();
 
-    removeStartRequest(ws, home);
-    expect(readStartRequest(ws, home, now)).toBeUndefined();
+    removeStartRequest(owner, home);
+    expect(readStartRequest(owner, home, now)).toBeUndefined();
   });
 
-  it('lists fresh requests of all workspaces', () => {
+  it('honours expiresAt, capped at the maximum lifetime', () => {
+    const now = 1_000_000;
+    const owner = { workspace: ws, requestedAt: now, pid: live };
+    writeStartRequest({ ...owner, expiresAt: now + 10 * 60_000 }, home);
+    expect(readStartRequest(owner, home, now + 9 * 60_000)).toBeDefined();
+    expect(readStartRequest(owner, home, now + 11 * 60_000)).toBeUndefined();
+
+    writeStartRequest({ ...owner, expiresAt: now + 10 * START_REQUEST_MAX_LIFETIME_MS }, home);
+    expect(readStartRequest(owner, home, now + START_REQUEST_MAX_LIFETIME_MS + 1)).toBeUndefined();
+  });
+
+  it('keeps one file per bridge, so concurrent bridges never clash', () => {
+    const now = Date.now();
+    const a = { workspace: ws, requestedAt: now, pid: live };
+    const b = { workspace: ws, requestedAt: now + 1, pid: otherLive };
+    writeStartRequest(a, home);
+    writeStartRequest(b, home);
+    expect(listStartRequests(home, now + 1).map((r) => r.pid).sort()).toEqual([live, otherLive].sort());
+
+    expect(updateStartRequest(a, { status: 'denied' }, home)).toBe(true);
+    expect(readStartRequest(b, home, now + 1)?.status).toBeUndefined();
+
+    removeStartRequest(a, home);
+    expect(readStartRequest(a, home, now)).toBeUndefined();
+    expect(readStartRequest(b, home, now + 1)).toBeDefined();
+  });
+
+  it('ignores updates and removals for a stale identity', () => {
+    const now = Date.now();
+    const old = { workspace: ws, requestedAt: now, pid: live };
+    const renewed = { workspace: ws, requestedAt: now + 5, pid: live }; // same bridge, new wait
+    writeStartRequest(renewed, home);
+    expect(updateStartRequest(old, { status: 'denied' }, home)).toBe(false);
+    removeStartRequest(old, home);
+    expect(readStartRequest(renewed, home, now + 5)?.status).toBeUndefined();
+  });
+
+  it('lists fresh requests of live bridges and sweeps the rest', () => {
     const other = path.join(tmp, 'other');
     fs.mkdirSync(other);
     const now = Date.now();
-    writeStartRequest({ workspace: ws, requestedAt: now, pid: 1 }, home);
-    writeStartRequest({ workspace: other, requestedAt: now - START_REQUEST_MAX_AGE_MS - 1, pid: 2 }, home);
-    expect(listStartRequests(home, now).map((r) => r.pid)).toEqual([1]);
+    writeStartRequest({ workspace: ws, requestedAt: now, pid: live }, home);
+    writeStartRequest({ workspace: other, requestedAt: now - START_REQUEST_MAX_AGE_MS - 1, pid: otherLive }, home);
+    writeStartRequest({ workspace: other, requestedAt: now, pid: dead }, home);
+
+    expect(listStartRequests(home, now).map((r) => r.pid)).toEqual([live]);
+    // Expired and orphaned files were deleted.
+    expect(fs.readdirSync(requestsDir(home))).toHaveLength(1);
   });
 
-  it('updates and removes a request only for its owner', () => {
-    const now = Date.now();
-    const a = { workspace: ws, requestedAt: now, pid: 1 };
-    const b = { workspace: ws, requestedAt: now + 1, pid: 2 };
-    writeStartRequest(a, home);
-    writeStartRequest(b, home); // bridge B replaces A's request
-
-    expect(updateStartRequest(a, { status: 'denied' }, home)).toBe(false);
-    const current = readStartRequest(ws, home, now);
-    expect(current?.pid).toBe(2);
-    expect(current?.status).toBeUndefined();
-
-    removeStartRequest(ws, home, a);
-    expect(readStartRequest(ws, home, now)?.pid).toBe(2);
-
-    expect(updateStartRequest(b, { status: 'prompting' }, home)).toBe(true);
-    expect(readStartRequest(ws, home, now)?.status).toBe('prompting');
-    removeStartRequest(ws, home, b);
-    expect(readStartRequest(ws, home, now)).toBeUndefined();
+  it('detects claims of live and exited extension hosts', () => {
+    const base = { workspace: ws, requestedAt: Date.now(), pid: live };
+    expect(isClaimedByLiveHost({ ...base, status: 'prompting', claimedBy: live })).toBe(true);
+    expect(isClaimedByLiveHost({ ...base, status: 'starting', claimedBy: dead })).toBe(false);
+    expect(isClaimedByLiveHost({ ...base, status: 'denied', claimedBy: live })).toBe(false);
+    expect(isClaimedByLiveHost({ ...base })).toBe(false);
   });
 
   it('returns nothing when the directory does not exist', () => {
     expect(listStartRequests(path.join(tmp, 'nowhere'))).toEqual([]);
+  });
+});
+
+describe('urlPort', () => {
+  it('uses the explicit port or the protocol default', () => {
+    expect(urlPort('http://127.0.0.1:37373/mcp')).toBe(37373);
+    expect(urlPort('http://127.0.0.1:80/mcp')).toBe(80);
+    expect(urlPort('http://127.0.0.1/mcp')).toBe(80);
+    expect(urlPort('https://localhost/mcp')).toBe(443);
   });
 });

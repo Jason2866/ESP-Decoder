@@ -16,9 +16,11 @@ import * as net from 'net';
 import * as readline from 'readline';
 import {
   findServerDiscovery,
+  isClaimedByLiveHost,
   readStartRequest,
   removeStartRequest,
   startMcpUri,
+  urlPort,
   writeStartRequest,
 } from './mcpDiscovery';
 
@@ -114,6 +116,23 @@ export class McpBridge {
     private readonly write: (message: JsonRpcMessage) => void
   ) {}
 
+  /**
+   * Endpoint for the next request. With discovery, re-read the advertisement
+   * every time: a cached URL could meanwhile belong to another project's
+   * server (port changed, then reused by a different window).
+   */
+  private async currentUrl(): Promise<string> {
+    if (this.options.port === undefined) {
+      const discovered = this.resolveUrl();
+      if (discovered) {
+        return discovered;
+      }
+      return this.ensureServer();
+    }
+    this.url ??= await this.ensureServer();
+    return this.url;
+  }
+
   private resolveUrl(): string | undefined {
     if (this.options.port !== undefined) {
       return `http://127.0.0.1:${this.options.port}/mcp`;
@@ -142,8 +161,9 @@ export class McpBridge {
 
     const { cwd, home, scheme, startTimeoutMs } = this.options;
     const start = this.env.now();
-    const owner = { requestedAt: start, pid: this.env.pid };
-    writeStartRequest({ workspace: cwd, ...owner }, home);
+    const owner = { workspace: cwd, requestedAt: start, pid: this.env.pid };
+    // Valid for the whole wait (plus slack), so a late confirmation still counts.
+    writeStartRequest({ ...owner, expiresAt: start + startTimeoutMs + 10_000 }, home);
     this.env.log(`No ESP Decoder MCP server for ${cwd} — asking VS Code to start one`);
     let uriOpened = false;
     try {
@@ -154,16 +174,15 @@ export class McpBridge {
           this.env.log(`ESP Decoder MCP server is up at ${url}`);
           return url;
         }
-        const stored = readStartRequest(cwd, home, this.env.now());
-        const request =
-          stored && stored.pid === owner.pid && stored.requestedAt === owner.requestedAt ? stored : undefined;
+        const request = readStartRequest(owner, home, this.env.now());
         if (request?.status === 'denied') {
           throw new Error('Starting the ESP Decoder MCP server was declined in VS Code');
         }
         if (request?.status === 'failed') {
           throw new Error(`ESP Decoder MCP server failed to start: ${request.error ?? 'unknown error'}`);
         }
-        const claimed = request?.status === 'prompting' || request?.status === 'starting';
+        // A claim of a window whose extension host died no longer counts.
+        const claimed = request !== undefined && isClaimedByLiveHost(request);
         if (!uriOpened && !claimed && this.env.now() - start >= URI_FALLBACK_DELAY_MS) {
           uriOpened = true;
           const uri = startMcpUri(scheme, cwd);
@@ -178,8 +197,7 @@ export class McpBridge {
           'open this project in VS Code with the ESP Decoder extension and confirm the start prompt'
       );
     } finally {
-      // Leave a request that another bridge for the same project wrote meanwhile.
-      removeStartRequest(cwd, home, owner);
+      removeStartRequest(owner, home);
     }
   }
 
@@ -226,17 +244,16 @@ export class McpBridge {
 
     let response: Response;
     try {
-      this.url ??= await this.ensureServer();
+      const url = await this.currentUrl();
       try {
-        response = await this.post(this.url, line);
+        response = await this.post(url, line);
       } catch (err) {
         if (!(err instanceof ConnectionRefusedError)) {
           throw err;
         }
         // Not delivered: the server went away (window closed/reloaded). Safe to retry.
         this.url = undefined;
-        this.url = await this.ensureServer();
-        response = await this.post(this.url, line);
+        response = await this.post(await this.ensureServer(), line);
       }
     } catch (err) {
       if (err instanceof ConnectionRefusedError || isConnectionRefused(err)) {
@@ -299,9 +316,9 @@ export class McpBridge {
 
 /** TCP probe: is something listening at the URL's host:port? */
 export function tcpReachable(url: string, timeoutMs = 1000): Promise<boolean> {
-  const { hostname, port } = new URL(url);
+  const { hostname } = new URL(url);
   return new Promise((resolve) => {
-    const socket = net.connect({ host: hostname, port: Number(port) });
+    const socket = net.connect({ host: hostname, port: urlPort(url) });
     const done = (ok: boolean) => {
       socket.destroy();
       resolve(ok);

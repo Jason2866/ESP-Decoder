@@ -62,7 +62,7 @@ There are two ways to connect an agent:
    `esp-decoder.mcp.enabled` is switched off.
 
    Bridge options: `--scheme <vscode-insiders|cursor|…>` (editor to wake;
-   the copy command adds it automatically), `--timeout <sec>`,
+   the copy command adds it automatically), `--timeout <sec>` (max. 3600),
    `--port <n>` (skip discovery, talk to a fixed port), `--no-auto-start`.
 
 3. Running servers advertise themselves in `~/.esp-decoder/mcp/servers/`

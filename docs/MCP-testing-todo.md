@@ -40,6 +40,11 @@ Server stays off (`esp-decoder.mcp.enabled: false`) unless noted.
       (macOS `open`, Linux `xdg-open`, Windows `rundll32`)
 - [ ] *Cancel* on the *Open Folder* prompt → agent gets "declined"
 - [ ] Nothing confirmed → agent gets the timeout error after 120 s
+- [ ] Reload the window **while the prompt is open** → the reloaded window
+      prompts again (orphaned claim is reclaimed); the agent keeps waiting
+- [ ] Two agents (bridges) for the same project at once → both get a server
+- [ ] Change `esp-decoder.mcp.port` while an agent session is open → next
+      tool call goes to the new port of the same project
 - [ ] **Window reload** while the agent session is open → next tool call
       reconnects (new port picked up from the discovery file)
 - [ ] Switching `esp-decoder.mcp.enabled` off stops an agent-started server
@@ -62,6 +67,7 @@ Server stays off (`esp-decoder.mcp.enabled: false`) unless noted.
 - [ ] **pioarduino "Upload and Monitor"** (intercepted) → lock held until the
       ESP Decoder monitor has taken over
 - [ ] Upload to a **different port** than the monitored one → no lock
+      (also for an intercepted "Upload and Monitor" with `--upload-port` set)
 - [ ] After a failed upload the lock is released and tools work again
 - [ ] Reconnect fails after upload (e.g. board unplugged) → lock clears,
       `get_status.connected` is `false`, `connect` works once the board is back

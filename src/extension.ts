@@ -7,7 +7,7 @@ import { findPioEnvironments, getPioBuildDir, selectElfFile, getMonitorBaudRate 
 import { findEspIdfBuilds } from './espIdfIntegration';
 import { EspDecoderMcpHttpServer, McpServerDeps } from './mcpServer';
 import { runUpload } from './mcpUpload';
-import { removeServerDiscovery, writeServerDiscovery } from './mcpDiscovery';
+import { removeServerDiscovery, urlPort, writeServerDiscovery } from './mcpDiscovery';
 import { AgentStartHandler, bridgeRegisterCommand, installBridge } from './mcpAgentStart';
 import { chipArch, KNOWN_CHIPS } from './chipTargets';
 
@@ -668,6 +668,25 @@ function isPioUploadAndMonitorTask(task: vscode.Task): boolean {
  * from its ProcessExecution.  Returns undefined if the task uses an
  * unsupported execution type.
  */
+/** `--upload-port <p>` / `--upload-port=<p>` of a PlatformIO task, if given. */
+function getUploadPortArg(task: vscode.Task): string | undefined {
+  const execution = task.execution;
+  if (!(execution instanceof vscode.ProcessExecution)) {
+    return undefined;
+  }
+  const args = (execution.args ?? []).map(String);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--upload-port' && args[i + 1]) {
+      return args[i + 1];
+    }
+    const match = /^--upload-port=(.+)$/.exec(args[i]);
+    if (match) {
+      return match[1];
+    }
+  }
+  return undefined;
+}
+
 function buildUploadOnlyTask(original: vscode.Task): vscode.Task | undefined {
   const execution = original.execution;
   if (!(execution instanceof vscode.ProcessExecution)) {
@@ -757,8 +776,15 @@ function subscribeToPioarduinoEvents(
       log.appendLine(
         `[ESP Decoder] Intercepting "${task.name}" — running upload only, then opening ESP Decoder monitor`,
       );
-      // Block MCP serial actions from now until the handover completes.
-      const releaseUploadLock = serial.beginExternalUpload();
+      // Block MCP serial actions from now until the handover completes — unless
+      // the upload explicitly targets another port than the monitored one
+      // (an unspecified port is treated conservatively as ours).
+      const uploadPort = getUploadPortArg(task);
+      const otherPort =
+        uploadPort !== undefined &&
+        serial.selectedPath !== undefined &&
+        !isSameSerialPort(uploadPort, serial.selectedPath);
+      const releaseUploadLock = otherPort ? () => {} : serial.beginExternalUpload();
 
       // Register the end listener BEFORE calling terminate() to avoid a race
       // where onDidEndTask fires before we start listening.
@@ -879,18 +905,25 @@ function subscribeToPioarduinoEvents(
     log.appendLine('[ESP Decoder] Subscribed to pioarduino upload lifecycle events');
 
     // Held from onWillUpload until onDidUpload has reacquired the port.
-    let pioUploadLock: { port: string | undefined; release: () => void } | undefined;
-    /** Take the lock if this upload event belongs to it (same port, or 'auto'). */
+    // One lock per upload port (key '' = port unspecified/'auto'), so
+    // overlapping uploads never lose each other's release handle.
+    const pioUploadLocks = new Map<string, () => void>();
+    const lockKey = (port: string | undefined) => (port ? normalizePortPath(port) : '');
+    /** Take the lock belonging to this upload event: same port, else the 'auto' one. */
     const takePioUploadLock = (port: string | undefined) => {
-      const lock = pioUploadLock;
-      if (!lock) {
-        return undefined;
+      let key = lockKey(port);
+      if (!pioUploadLocks.has(key)) {
+        if (pioUploadLocks.has('')) {
+          key = ''; // an 'auto' upload resolved to this port
+        } else if (!port && pioUploadLocks.size === 1) {
+          key = pioUploadLocks.keys().next().value as string; // the only upload running
+        } else {
+          return undefined; // another port's upload finished — keep ours
+        }
       }
-      if (port && lock.port && !isSameSerialPort(port, lock.port)) {
-        return undefined; // another port's upload finished — keep ours
-      }
-      pioUploadLock = undefined;
-      return lock.release;
+      const release = pioUploadLocks.get(key);
+      pioUploadLocks.delete(key);
+      return release;
     };
 
     context.subscriptions.push(
@@ -912,8 +945,8 @@ function subscribeToPioarduinoEvents(
         );
 
         // Block MCP serial actions until onDidUpload has reacquired the port.
-        takePioUploadLock(port)?.();
-        pioUploadLock = { port, release: serial.beginExternalUpload() };
+        pioUploadLocks.get(lockKey(port))?.(); // a repeated willUpload for the same port
+        pioUploadLocks.set(lockKey(port), serial.beginExternalUpload());
 
         // Tell pioarduino to wait until we have fully released the port.
         waitUntil(serial.releasePort());
@@ -1057,7 +1090,7 @@ function setupMcpServer(
       return;
     }
     const url = mcpServer.url;
-    const port = Number(new URL(url).port);
+    const port = urlPort(url);
     for (const workspace of servedFolders()) {
       try {
         writeServerDiscovery({ workspace, port, pid: process.pid, url });

@@ -14,6 +14,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   espDecoderHome,
+  isClaimedByLiveHost,
   isInsideWorkspace,
   listStartRequests,
   START_MCP_URI_PATH,
@@ -67,13 +68,21 @@ export class AgentStartHandler implements vscode.Disposable {
   /** Handle all pending requests that belong to this window. */
   async scan(): Promise<void> {
     const pending = listStartRequests(this.deps.home).filter(
-      (r) => (r.status === undefined || r.status === 'pending') && this.folderFor(r.workspace)
+      (r) =>
+        this.folderFor(r.workspace) &&
+        (r.status === undefined ||
+          r.status === 'pending' ||
+          // Claimed by a window whose extension host has since exited: reclaim.
+          ((r.status === 'prompting' || r.status === 'starting') && !isClaimedByLiveHost(r)))
     );
     await Promise.all(pending.map((r) => this.handle(r)));
   }
 
   /** Update only if the file still holds this request (another bridge may have replaced it). */
-  private update(request: StartRequest, patch: Partial<Pick<StartRequest, 'status' | 'error'>>): void {
+  private update(
+    request: StartRequest,
+    patch: Partial<Pick<StartRequest, 'status' | 'error' | 'claimedBy'>>
+  ): void {
     try {
       updateStartRequest(request, patch, this.deps.home);
     } catch (err) {
@@ -99,7 +108,7 @@ export class AgentStartHandler implements vscode.Disposable {
         return;
       }
       if (policy === 'ask') {
-        this.update(request, { status: 'prompting' });
+        this.update(request, { status: 'prompting', claimedBy: process.pid });
         const allow = 'Allow';
         const always = 'Always Allow';
         const choice = await vscode.window.showInformationMessage(
@@ -119,7 +128,7 @@ export class AgentStartHandler implements vscode.Disposable {
           return;
         }
       }
-      this.update(request, { status: 'starting' });
+      this.update(request, { status: 'starting', claimedBy: process.pid });
       this.deps.log.appendLine(`[ESP Decoder] MCP: starting server on agent request (${request.workspace})`);
       const error = await this.deps.startForAgent();
       if (error) {

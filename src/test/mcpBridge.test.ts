@@ -45,8 +45,9 @@ import { parseBridgeArgs } from '../mcpBridgeMain.js';
 import { AgentStartHandler, bridgeRegisterCommand, installBridge } from '../mcpAgentStart.js';
 import {
   findServerDiscovery,
-  readStartRequest,
+  listStartRequests,
   removeServerDiscovery,
+  updateStartRequest,
   writeServerDiscovery,
   writeStartRequest,
 } from '../mcpDiscovery.js';
@@ -57,10 +58,10 @@ import type { SerialPortManager } from '../serialPortManager.js';
 // Fixtures
 // ---------------------------------------------------------------------------
 
-function makeDeps(): McpServerDeps {
+function makeDeps(selectedPath = '/dev/cu.test'): McpServerDeps {
   return {
     serial: {
-      selectedPath: '/dev/cu.test',
+      selectedPath,
       baudRate: 115200,
       isConnected: true,
       isReconnecting: false,
@@ -252,6 +253,26 @@ describe('McpBridge — proxying to a running server', () => {
     expect(output[0]).toMatchObject({ id: 7, error: { message: expect.stringMatching(/not running/) } });
   });
 
+  it('re-reads the advertisement for every request instead of trusting a cached URL', async () => {
+    // Project A's server moves; its old URL now belongs to another project.
+    const serverA = new EspDecoderMcpHttpServer(makeDeps('/dev/cu.project-a'));
+    const serverOther = new EspDecoderMcpHttpServer(makeDeps('/dev/cu.other-project'));
+    servers.push(serverA, serverOther);
+    await serverOther.start(0);
+    await serverA.start(0);
+    const advertise = (url: string) =>
+      writeServerDiscovery({ workspace: ws, port: Number(new URL(url).port), pid: process.pid, url }, home);
+
+    advertise(serverOther.url!); // A was here first …
+    const { bridge, output } = makeBridge({ autoStart: false });
+    await bridge.handleLine(initialize());
+    advertise(serverA.url!); // … then moved; the old port is still served, by someone else
+
+    await bridge.handleLine(call(2, 'tools/call', { name: 'get_status', arguments: {} }));
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect(JSON.parse((output[1] as any).result.content[0].text).port).toBe('/dev/cu.project-a');
+  });
+
   it('follows the server to a new port after a restart', async () => {
     const win = makeWindow([ws]);
     await win.startServer();
@@ -286,7 +307,7 @@ describe('McpBridge + AgentStartHandler — starting the server on demand', () =
     expect(output[0]).toMatchObject({ id: 1, result: { serverInfo: { name: 'esp-decoder' } } });
     expect(env.openUri).not.toHaveBeenCalled();
     // The request file is cleaned up.
-    expect(readStartRequest(path.join(ws, 'sub'), home, Date.now())).toBeUndefined();
+    expect(listStartRequests(home)).toEqual([]);
   });
 
   it('starts without asking when agentStart is "always"', async () => {
@@ -365,6 +386,54 @@ describe('McpBridge + AgentStartHandler — starting the server on demand', () =
     expect(output[0]).toMatchObject({ result: expect.anything() });
   });
 
+  it('opens the URI when the claiming window\'s extension host has died', async () => {
+    const { bridge, output, env } = makeBridge({ startTimeoutMs: 10_000 });
+    const origSleep = env.sleep;
+    env.sleep = async (ms) => {
+      // A window claimed the request, then its extension host exited.
+      for (const r of listStartRequests(home)) {
+        updateStartRequest(r, { status: 'prompting', claimedBy: 2 ** 30 }, home);
+      }
+      await origSleep(ms);
+    };
+    await bridge.handleLine(initialize());
+    expect(env.openUri).toHaveBeenCalledOnce();
+    expect(output[0]).toMatchObject({ error: expect.anything() });
+  });
+
+  it('a window reclaims a request whose claiming extension host has died', async () => {
+    writeStartRequest(
+      { workspace: ws, requestedAt: Date.now(), pid: process.pid, status: 'prompting', claimedBy: 2 ** 30 },
+      home
+    );
+    const win = makeWindow([ws]);
+    await win.handler.scan();
+    expect(win.server).toBeDefined();
+  });
+
+  it('a window leaves a request claimed by a live extension host alone', async () => {
+    writeStartRequest(
+      { workspace: ws, requestedAt: Date.now(), pid: process.pid, status: 'prompting', claimedBy: process.ppid },
+      home
+    );
+    const win = makeWindow([ws]);
+    await win.handler.scan();
+    expect(win.server).toBeUndefined();
+    expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+  });
+
+  it('records the claiming extension host', async () => {
+    let seen: unknown;
+    vi.mocked(vscode.window.showInformationMessage).mockImplementationOnce((async () => {
+      seen = listStartRequests(home)[0];
+      return 'Allow';
+    }) as never);
+    writeStartRequest({ workspace: ws, requestedAt: Date.now(), pid: process.pid }, home);
+    const win = makeWindow([ws]);
+    await win.handler.scan();
+    expect(seen).toMatchObject({ status: 'prompting', claimedBy: process.pid });
+  });
+
   it('shares one start across concurrent requests', async () => {
     const win = makeWindow([ws]);
     const { bridge, output } = makeBridge({}, [win]);
@@ -390,21 +459,21 @@ describe('AgentStartHandler.handleUri', () => {
   });
 
   it('ignores other paths', async () => {
-    writeStartRequest({ workspace: ws, requestedAt: Date.now(), pid: 1 }, home);
+    writeStartRequest({ workspace: ws, requestedAt: Date.now(), pid: process.pid }, home);
     const win = makeWindow([ws]);
     await win.handler.handleUri(uri(ws, '/other'));
     expect(win.server).toBeUndefined();
   });
 
   it('starts the server when the project is open in this window', async () => {
-    writeStartRequest({ workspace: ws, requestedAt: Date.now(), pid: 1 }, home);
+    writeStartRequest({ workspace: ws, requestedAt: Date.now(), pid: process.pid }, home);
     const win = makeWindow([ws]);
     await win.handler.handleUri(uri(ws));
     expect(win.server).toBeDefined();
   });
 
   it('offers to open the project folder in a new window otherwise', async () => {
-    writeStartRequest({ workspace: ws, requestedAt: Date.now(), pid: 1 }, home);
+    writeStartRequest({ workspace: ws, requestedAt: Date.now(), pid: process.pid }, home);
     h.answer = 'Open Folder';
     const win = makeWindow([path.join(tmp, 'elsewhere')]);
     await win.handler.handleUri(uri(ws));
@@ -415,16 +484,16 @@ describe('AgentStartHandler.handleUri', () => {
     );
     expect(win.server).toBeUndefined();
     // Still pending for the new window to claim.
-    expect(readStartRequest(ws, home, Date.now())?.status).toBeUndefined();
+    expect(listStartRequests(home)[0]?.status).toBeUndefined();
   });
 
   it('marks the request denied when opening the folder is cancelled', async () => {
-    writeStartRequest({ workspace: ws, requestedAt: Date.now(), pid: 1 }, home);
+    writeStartRequest({ workspace: ws, requestedAt: Date.now(), pid: process.pid }, home);
     h.answer = 'Cancel';
     const win = makeWindow([path.join(tmp, 'elsewhere')]);
     await win.handler.handleUri(uri(ws));
     expect(vscode.commands.executeCommand).not.toHaveBeenCalled();
-    expect(readStartRequest(ws, home, Date.now())?.status).toBe('denied');
+    expect(listStartRequests(home)[0]?.status).toBe('denied');
   });
 });
 
@@ -440,6 +509,7 @@ describe('bridge helpers', () => {
     expect(
       parseBridgeArgs(['--cwd', '/x', '--port', '4000', '--scheme', 'cursor', '--timeout', '5', '--no-auto-start'], {}, '/p')
     ).toEqual({ cwd: path.resolve('/x'), port: 4000, scheme: 'cursor', startTimeoutMs: 5000, autoStart: false });
+    expect(parseBridgeArgs(['--timeout', '600'], {}, '/p').startTimeoutMs).toBe(600_000);
     // A relative --cwd resolves against the launch directory.
     expect(parseBridgeArgs(['--cwd', 'fw'], {}, path.resolve('/p')).cwd).toBe(path.resolve('/p', 'fw'));
     expect(parseBridgeArgs([], { ESP_DECODER_MCP_PORT: '4001', ESP_DECODER_MCP_SCHEME: 'vscode-insiders' }, '/p'))
@@ -451,6 +521,7 @@ describe('bridge helpers', () => {
     [['--port', '70000']],
     [['--scheme', 'bad scheme']],
     [['--timeout', '0']],
+    [['--timeout', '7200']],
     [['--port']],
     [['--unknown']],
   ])('rejects invalid arguments %j', (argv) => {
