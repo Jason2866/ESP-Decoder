@@ -63,10 +63,13 @@ describe('workspace paths', () => {
   });
 
   it('keeps the separator of a root path', () => {
-    expect(normalizeWorkspacePath('/', 'linux')).toBe('/');
     if (process.platform === 'win32') {
+      // path.resolve('/') is the root of the current drive on Windows.
       expect(normalizeWorkspacePath('C:\\')).toBe('c:\\');
       expect(isInsideWorkspace('C:\\project', 'C:\\')).toBe(true);
+    } else {
+      expect(normalizeWorkspacePath('/', 'linux')).toBe('/');
+      expect(isInsideWorkspace('/project', '/')).toBe(true);
     }
   });
 
