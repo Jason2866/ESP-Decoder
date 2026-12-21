@@ -16,7 +16,7 @@ import { findPioEnvironments } from './pioIntegration';
 import { findEspIdfBuilds } from './espIdfIntegration';
 import { withImprovSession } from './improvWiFi';
 import type { SessionConfig } from './webviewPanel';
-import type { UploadResult } from './mcpUpload';
+import type { LastUpload, UploadOptions, UploadResult } from './mcpUpload';
 
 /**
  * Narrow view of EspDecoderWebviewPanel — the MCP layer reads the same
@@ -36,8 +36,19 @@ export interface McpServerDeps {
   data: MonitorDataSource;
   getWorkspaceFolder(): string | undefined;
   log: vscode.OutputChannel;
-  runUpload(environment?: string, firmwarePath?: string): Promise<UploadResult>;
+  runUpload(environment?: string, firmwarePath?: string, options?: UploadOptions): Promise<UploadResult>;
+  /** Outcome of the most recent upload, reported by get_status. */
+  getLastUpload?(): LastUpload | undefined;
+  /** How long upload_firmware waits before answering that the upload still runs. */
+  uploadResponseWaitMs?: number;
 }
+
+/**
+ * upload_firmware answers within this time even if the upload runs on: MCP
+ * clients commonly give up on a request after about a minute, and a flash of
+ * a large image at a low baud rate takes longer.
+ */
+export const UPLOAD_RESPONSE_WAIT_MS = 45_000;
 
 const READ_SERIAL_DEFAULT_LINES = 200;
 const READ_SERIAL_MAX_LINES = 1000;
@@ -158,7 +169,7 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
     'get_status',
     {
       description:
-        'Get monitor status: connection state, port, baud rate, whether a firmware upload is running (serial actions are refused until it finishes), configured ELF/architecture, crash count, and the latest serial log cursor.',
+        'Get monitor status: connection state, port, baud rate, whether a firmware upload is running (serial actions are refused until it finishes), the outcome of the last upload (lastUpload), configured ELF/architecture, crash count, and the latest serial log cursor.',
       annotations: { readOnlyHint: true },
     },
     async () => {
@@ -169,6 +180,7 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
         baudRate: serial.baudRate,
         isReconnecting: serial.isReconnecting,
         uploadInProgress: serial.uploadInProgress,
+        lastUpload: deps.getLastUpload?.(),
         elfPath: config.elfPath,
         targetArch: config.targetArch,
         crashCount: data.getCrashEvents().length,
@@ -392,7 +404,7 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
     'upload_firmware',
     {
       description:
-        'Build & flash firmware to the board via PlatformIO (pio run -t upload) or ESP-IDF (idf.py flash), or flash a prebuilt merged image with esptool. Runs as a visible VS Code task. The serial port is released during the upload and reconnected afterwards.',
+        'Build & flash firmware to the board via PlatformIO (pio run -t upload) or ESP-IDF (idf.py flash), or flash a prebuilt merged image with esptool. Runs as a visible VS Code task. The serial port is released during the upload and reconnected afterwards. Returns the result when the upload ends within about 45 s; otherwise returns {status: "running"} and the upload goes on: poll get_status until uploadInProgress is false, then read lastUpload.',
       inputSchema: {
         environment: z
           .string()
@@ -402,12 +414,40 @@ export function buildMcpServer(deps: McpServerDeps): McpServer {
           .string()
           .optional()
           .describe('Path to a prebuilt merged firmware image inside the workspace; flashed at offset 0x0 with esptool'),
+        baudRate: z
+          .number()
+          .int()
+          .positive()
+          .max(16_000_000)
+          .optional()
+          .describe(
+            'Flashing baud rate, for a prebuilt image (firmwarePath) or idf.py. Default for an image: upload_speed from platformio.ini (of the first default_envs entry or [env]), else 460800. Not accepted for PlatformIO environments: they always use upload_speed from platformio.ini'
+          ),
       },
       annotations: { destructiveHint: true },
     },
-    async ({ environment, firmwarePath }) => {
+    async ({ environment, firmwarePath, baudRate }) => {
       assertNoUpload(serial, 'start another upload');
-      return jsonResult(await deps.runUpload(environment, firmwarePath));
+      const upload = deps.runUpload(environment, firmwarePath, baudRate !== undefined ? { baudRate } : undefined);
+      // Its outcome is recorded for get_status; don't let a late rejection go unhandled.
+      upload.catch(() => {});
+      let timer: NodeJS.Timeout | undefined;
+      const waited = new Promise<'running'>((resolve) => {
+        timer = setTimeout(() => resolve('running'), deps.uploadResponseWaitMs ?? UPLOAD_RESPONSE_WAIT_MS);
+      });
+      try {
+        const outcome = await Promise.race([upload, waited]);
+        if (outcome === 'running') {
+          return jsonResult({
+            status: 'running',
+            message:
+              'The upload is still running. Poll get_status until uploadInProgress is false, then read lastUpload for the result.',
+          });
+        }
+        return jsonResult(outcome);
+      } finally {
+        clearTimeout(timer);
+      }
     }
   );
 

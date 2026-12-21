@@ -107,8 +107,10 @@ Available tools: `list_ports`, `connect`, `disconnect`, `get_status`,
 `read_serial` (cursor-based log tailing), `send_serial`, `hard_reset`,
 `provision_wifi` (Improv-WiFi serial provisioning), `list_crashes`,
 `decode_crash`, `upload_firmware` (runs `pio run -t upload` or
-`idf.py flash` as a VS Code task, releasing/reacquiring the serial port
-around the flash), and `list_environments`.
+`idf.py flash` as a VS Code task, or flashes a prebuilt image with esptool,
+releasing/reacquiring the serial port around the flash; optional `baudRate`
+for images and `idf.py`),
+and `list_environments`.
 
 See [docs/MCP.md](docs/MCP.md) for full documentation and
 [skills/esp-decoder-mcp/](skills/esp-decoder-mcp/SKILL.md) for a ready-made

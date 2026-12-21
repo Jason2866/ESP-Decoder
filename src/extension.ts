@@ -6,7 +6,7 @@ import { EspDecoderWebviewPanel, SessionConfig } from './webviewPanel';
 import { findPioEnvironments, getPioBuildDir, selectElfFile, getMonitorBaudRate } from './pioIntegration';
 import { findEspIdfBuilds } from './espIdfIntegration';
 import { EspDecoderMcpHttpServer, McpServerDeps } from './mcpServer';
-import { runUpload } from './mcpUpload';
+import { getLastUpload, runUpload } from './mcpUpload';
 import { removeServerDiscovery, urlPort, writeServerDiscovery } from './mcpDiscovery';
 import { AgentStartHandler, bridgeRegisterCommand, installBridge } from './mcpAgentStart';
 import { chipArch, KNOWN_CHIPS } from './chipTargets';
@@ -1114,13 +1114,14 @@ function setupMcpServer(
     data: panel,
     getWorkspaceFolder,
     log,
-    runUpload: (environment, firmwarePath) => {
+    runUpload: (environment, firmwarePath, options) => {
       const folder = getWorkspaceFolder();
       if (!folder) {
         return Promise.reject(new Error('No workspace folder open'));
       }
-      return runUpload(serial, folder, environment, firmwarePath, log);
+      return runUpload(serial, folder, environment, firmwarePath, log, options);
     },
+    getLastUpload,
   };
 
   /**

@@ -105,13 +105,13 @@ There are two ways to connect an agent:
 | `list_ports` | — | available serial ports (Bluetooth filtered out) |
 | `connect` | `port?`, `baudRate?` | connects; auto-selects when exactly one port exists |
 | `disconnect` | — | closes the port |
-| `get_status` | — | connection, port, baud, `uploadInProgress`, ELF path, arch, crash count, latest log cursor |
+| `get_status` | — | connection, port, baud, `uploadInProgress`, `lastUpload` (outcome of the last upload), ELF path, arch, crash count, latest log cursor |
 | `read_serial` | `after_cursor?`, `max_lines?` (≤1000) | new lines + `next_cursor` + `dropped` flag, ANSI stripped |
 | `send_serial` | `data`, `append_newline?` | sends text to the device |
 | `hard_reset` | — | reboots the board via RTS toggle |
 | `list_crashes` | — | detected crash events (panics, Guru Meditation, asserts) with summaries |
 | `decode_crash` | `crash_id` | resolved backtrace (function/file/line), registers, fault info |
-| `upload_firmware` | `environment?`, `firmwarePath?` | builds & flashes via `pio run -t upload` / `idf.py flash`, or flashes a prebuilt merged image with esptool at `0x0`; exit code + output tail |
+| `upload_firmware` | `environment?`, `firmwarePath?`, `baudRate?` | builds & flashes via `pio run -t upload` / `idf.py flash`, or flashes a prebuilt merged image with esptool at `0x0`; exit code + output tail, or `{status: "running"}` after 45 s |
 | `list_environments` | — | unique configured PlatformIO environment names with ELF paths, plus ESP-IDF builds |
 
 ## Usage patterns
@@ -139,6 +139,23 @@ merged factory image, connect to the board and pass its path relative to the
 workspace as `firmwarePath`; the file must be inside the open workspace and is
 written at offset `0x0` with esptool. Choose either `environment` or
 `firmwarePath`.
+
+`baudRate` sets the flashing speed of a prebuilt image or of `idf.py`
+(passed as `-b <baud>`). Without it, a prebuilt image is flashed at the
+`upload_speed` of the first `default_envs` entry in `platformio.ini` (or
+`[env]`, following `extends`), else 460800; `idf.py` keeps its own default.
+PlatformIO environments always flash at their `upload_speed` (`pio run` has no
+option to override it), so `baudRate` is refused there.
+
+`upload_firmware` answers within about 45 s. Many MCP clients give up on a
+request after a minute, and a large image at a low baud rate takes longer. If
+the upload is still running then, the answer is `{status: "running"}` and the
+upload goes on: poll `get_status` until `uploadInProgress` is `false`, then
+read `get_status.lastUpload` (`label`, `finishedAt`, and `result` or `error`).
+
+`outputTail` keeps the last 8 KB of the tool output, with each run of progress
+lines (`Writing at 0x…`, progress bars) reduced to its last line, so build and
+flasher messages before the progress stay visible.
 
 **During an upload** — while any firmware upload runs (started via
 `upload_firmware` or from pioarduino), every tool that touches the serial

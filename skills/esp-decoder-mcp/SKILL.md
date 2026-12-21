@@ -57,8 +57,13 @@ After editing firmware source:
    Environment discovery requires a built ELF, so environments without one
    are omitted; build a missing environment before selecting it. The serial
    port is released and a reconnect is attempted after upload; the build runs
-   as a visible VS Code task (can take minutes).
-2. On `success: false`, read `outputTail` for the compiler/flasher error.
+   as a visible VS Code task (can take minutes). PlatformIO flashes at
+   `upload_speed` from `platformio.ini`; `baudRate` applies only to a prebuilt
+   image (`firmwarePath`) or `idf.py`.
+2. If the answer is `{status: "running"}`, the upload goes on: poll
+   `get_status` until `uploadInProgress` is `false`, then read
+   `get_status.lastUpload`. On `success: false`, read `outputTail` for the
+   compiler/flasher error.
 3. Check `get_status.connected`. If it is false, call `connect` before reading
    serial output; a successful upload does not guarantee that the monitor
    reconnected.

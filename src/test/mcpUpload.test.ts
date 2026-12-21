@@ -83,7 +83,13 @@ vi.mock('../pioIntegration', () => ({ findPioEnvironments: vi.fn(async () => [])
 vi.mock('../espIdfIntegration', () => ({ findEspIdfBuilds: vi.fn(async () => []) }));
 
 import * as childProcess from 'child_process';
-import { runUpload, MCP_UPLOAD_TASK_TYPE } from '../mcpUpload.js';
+import {
+  runUpload,
+  MCP_UPLOAD_TASK_TYPE,
+  compactUploadOutput,
+  readPioUploadSpeed,
+  getLastUpload,
+} from '../mcpUpload.js';
 import { findPioEnvironments } from '../pioIntegration';
 import { findEspIdfBuilds } from '../espIdfIntegration';
 import type { SerialPortManager } from '../serialPortManager.js';
@@ -569,5 +575,185 @@ describe('runUpload — execution and serial port bracketing', () => {
       expect(result).toMatchObject({ success: false, exitCode: null });
       expect(result.outputTail).toMatch(/timed out/);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Baud rate
+// ---------------------------------------------------------------------------
+
+describe('upload baud rate', () => {
+  const ini = path.join(workspace, 'platformio.ini');
+  afterEach(() => {
+    fs.rmSync(ini, { force: true });
+  });
+
+  function esptoolBaud(): string {
+    const args = spawnMock.mock.calls[0][1] as string[];
+    return args[args.indexOf('--baud') + 1];
+  }
+
+  it('flashes a prebuilt image at upload_speed of the first default_envs', async () => {
+    fs.writeFileSync(
+      ini,
+      '[platformio]\ndefault_envs = p4, other\n\n[env]\nupload_speed = 921600\n\n[env:p4]\nupload_speed = 2000000 ; CP210x\n'
+    );
+    spawnSyncMock.mockReturnValue(spawnSyncResult(0, 'esptool v5.6.0\n'));
+    await runUpload(asSerial(makeSerial()), workspace, undefined, 'build/merged.bin', log);
+    expect(esptoolBaud()).toBe('2000000');
+  });
+
+  it('prefers a requested baud rate over platformio.ini', async () => {
+    fs.writeFileSync(ini, '[env]\nupload_speed = 921600\n');
+    spawnSyncMock.mockReturnValue(spawnSyncResult(0, 'esptool v5.6.0\n'));
+    await runUpload(asSerial(makeSerial()), workspace, undefined, 'build/merged.bin', log, { baudRate: 1500000 });
+    expect(esptoolBaud()).toBe('1500000');
+  });
+
+  it('keeps 460800 without platformio.ini', async () => {
+    spawnSyncMock.mockReturnValue(spawnSyncResult(0, 'esptool v5.6.0\n'));
+    await runUpload(asSerial(makeSerial()), workspace, undefined, 'build/merged.bin', log);
+    expect(esptoolBaud()).toBe('460800');
+  });
+
+  it('passes a requested baud rate to idf.py', async () => {
+    findIdfMock.mockResolvedValue([{ elfPath: '/ws/build/app.elf' }] as Awaited<ReturnType<typeof findEspIdfBuilds>>);
+    await runUpload(asSerial(makeSerial()), workspace, undefined, undefined, log, { baudRate: 921600 });
+    expect(spawnMock.mock.calls[0][1]).toEqual(['flash', '-p', '/dev/cu.usbmodem1', '-b', '921600']);
+  });
+
+  it('refuses a baud rate for PlatformIO, which only takes upload_speed, before touching the port', async () => {
+    findPioMock.mockResolvedValue([pioEnv('esp32dev')]);
+    const serial = makeSerial();
+    await expect(
+      runUpload(asSerial(serial), workspace, undefined, undefined, log, { baudRate: 921600 })
+    ).rejects.toThrow(/upload_speed in \[env:esp32dev\]/);
+    expect(serial.releasePort).not.toHaveBeenCalled();
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it('adds nothing to the PlatformIO command without a baud rate', async () => {
+    findPioMock.mockResolvedValue([pioEnv('esp32dev')]);
+    await runUpload(asSerial(makeSerial()), workspace, undefined, undefined, log);
+    expect(spawnMock.mock.calls[0][1]).toEqual(['run', '-e', 'esp32dev', '-t', 'upload', '--upload-port', '/dev/cu.usbmodem1']);
+  });
+
+  it('rejects an invalid baud rate before touching the port', async () => {
+    findPioMock.mockResolvedValue([pioEnv('esp32dev')]);
+    const serial = makeSerial();
+    await expect(
+      runUpload(asSerial(serial), workspace, undefined, undefined, log, { baudRate: 1.5 })
+    ).rejects.toThrow(/Invalid baud rate/);
+    expect(serial.releasePort).not.toHaveBeenCalled();
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it('reads upload_speed through extends and [env], and ignores non-numbers', () => {
+    fs.writeFileSync(
+      ini,
+      [
+        '; comment',
+        '[env]',
+        'upload_speed = 115200',
+        '[env:base]',
+        'upload_speed = 2000000',
+        '[env:child]',
+        'extends = env:base',
+        '[env:plain]',
+        'board = x',
+        '[env:var]',
+        'upload_speed = ${env.upload_speed}',
+        '[env:loop]',
+        'extends = env:loop',
+      ].join('\n')
+    );
+    expect(readPioUploadSpeed(workspace, 'child')).toBe(2000000);
+    expect(readPioUploadSpeed(workspace, 'plain')).toBe(115200);
+    expect(readPioUploadSpeed(workspace, 'var')).toBeUndefined();
+    expect(readPioUploadSpeed(workspace, 'loop')).toBe(115200);
+    expect(readPioUploadSpeed(workspace)).toBe(115200);
+    fs.rmSync(ini);
+    expect(readPioUploadSpeed(workspace, 'child')).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Output compaction and last upload
+// ---------------------------------------------------------------------------
+
+describe('compactUploadOutput', () => {
+  it('keeps the last line of a progress run, blank lines between included', () => {
+    const out = [
+      'Compressed 5487600 bytes to 2532137...',
+      'Writing at 0x00010000 [>   ]   0.6% 16.00kB/2.41MB [0s] ',
+      '',
+      'Writing at 0x00020000 [=>  ]  10.0% 241kB/2.41MB [3s] ',
+      '',
+      'Writing at 0x0054bbf0 [====] 100.0% 2.41MB/2.41MB [37s] ',
+      'Wrote 5487600 bytes (2532137 compressed) at 0x00010000 in 37.3 seconds (1177.9 kbit/s).',
+      'Hash of data verified.',
+      '',
+    ].join('\n');
+    expect(compactUploadOutput(out)).toBe(
+      [
+        'Compressed 5487600 bytes to 2532137...',
+        'Writing at 0x0054bbf0 [====] 100.0% 2.41MB/2.41MB [37s] ',
+        'Wrote 5487600 bytes (2532137 compressed) at 0x00010000 in 37.3 seconds (1177.9 kbit/s).',
+        'Hash of data verified.',
+        '',
+      ].join('\n')
+    );
+  });
+
+  it('keeps the last version of a line rewritten with carriage returns, and progress bars', () => {
+    const out = 'Unpacking\r10%\r100%\nUploading [\u2588\u2588\u2591\u2591\u2591\u2591] 30%\r\nUploading [\u2588\u2588\u2588\u2588\u2588\u2588] 100%\r\ndone';
+    expect(compactUploadOutput(out)).toBe('100%\nUploading [\u2588\u2588\u2588\u2588\u2588\u2588] 100%\ndone');
+  });
+
+  it('drops terminal control sequences, so a progress line behind ESC[K is still one', () => {
+    const out = '\x1b[KWriting at 0x10000 [=   ] 1.0%\n\n\x1b[KWriting at 0x20000 [====] 100.0%\n\x1b[32mSUCCESS\x1b[0m\n';
+    expect(compactUploadOutput(out)).toBe('Writing at 0x20000 [====] 100.0%\nSUCCESS\n');
+  });
+
+  it('leaves ordinary output alone', () => {
+    expect(compactUploadOutput('a\n\nb\n')).toBe('a\n\nb\n');
+    expect(compactUploadOutput('')).toBe('');
+  });
+
+  it('is applied to the result tail, which then holds what came before the progress', async () => {
+    findPioMock.mockResolvedValue([pioEnv('esp32dev')]);
+    const progress = Array.from({ length: 400 }, (_, i) => `Writing at 0x${(0x10000 + i * 0x1000).toString(16)} [====] ${(i / 4).toFixed(1)}%`).join('\n\n');
+    childExiting(0, `Linking .pio/build/esp32dev/firmware.elf\n${progress}\nHash of data verified.\n`);
+    const result = await runUpload(asSerial(makeSerial()), workspace, undefined, undefined, log);
+    expect(result.outputTail).toContain('Linking .pio/build/esp32dev/firmware.elf');
+    expect(result.outputTail.match(/Writing at/g)).toHaveLength(1);
+    expect(result.outputTail.endsWith('Hash of data verified.\n')).toBe(true);
+  });
+});
+
+describe('getLastUpload', () => {
+  beforeEach(() => {
+    findPioMock.mockResolvedValue([pioEnv('esp32dev')]);
+  });
+
+  it('records the result of a finished upload', async () => {
+    childExiting(1, 'Failed to connect\n');
+    const result = await runUpload(asSerial(makeSerial()), workspace, undefined, undefined, log);
+    expect(getLastUpload()).toMatchObject({ label: 'pio upload (esp32dev)', result });
+    expect(Date.parse(getLastUpload()!.finishedAt)).not.toBeNaN();
+  });
+
+  it('records an error, but not a refused upload', async () => {
+    await expect(runUpload(asSerial(makeSerial()), workspace, 'nope', undefined, log)).rejects.toThrow();
+    expect(getLastUpload()).toMatchObject({ error: expect.stringMatching(/Unknown PlatformIO environment/) });
+
+    childExiting(0, 'ok\n');
+    await runUpload(asSerial(makeSerial()), workspace, undefined, undefined, log);
+    const busy = makeSerial();
+    busy.acquireUploadOwnership.mockImplementation(() => {
+      throw new Error('An upload is already in progress');
+    });
+    await expect(runUpload(asSerial(busy), workspace, undefined, undefined, log)).rejects.toThrow(/already/);
+    expect(getLastUpload()?.result?.success).toBe(true);
   });
 });

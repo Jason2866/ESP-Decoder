@@ -74,7 +74,7 @@ import * as pioIntegration from '../pioIntegration.js';
 import * as espIdfIntegration from '../espIdfIntegration.js';
 import * as improvWiFi from '../improvWiFi.js';
 import type { CrashEvent } from '../crashDecoder.js';
-import type { UploadResult } from '../mcpUpload.js';
+import type { LastUpload, UploadResult } from '../mcpUpload.js';
 
 const vscode = await import('vscode');
 
@@ -683,7 +683,58 @@ describe('MCP tools', () => {
 
     const result = await callTool(client, 'upload_firmware', { environment: 'esp32dev' });
     expect(result).toEqual(uploadResult);
-    expect(runUpload).toHaveBeenCalledWith('esp32dev', undefined);
+    expect(runUpload).toHaveBeenCalledWith('esp32dev', undefined, undefined);
+  });
+
+  it('upload_firmware forwards a requested baud rate', async () => {
+    const runUpload = vi.fn(async () => ({ success: true, exitCode: 0, durationMs: 1, outputTail: '' }));
+    const client = await connectClient(makeDeps({ runUpload }));
+
+    await callTool(client, 'upload_firmware', { environment: 'esp32dev', baudRate: 2000000 });
+    expect(runUpload).toHaveBeenCalledWith('esp32dev', undefined, { baudRate: 2000000 });
+    await expect(callTool(client, 'upload_firmware', { baudRate: 0 })).rejects.toThrow();
+    expect(runUpload).toHaveBeenCalledOnce();
+  });
+
+  it('upload_firmware answers "running" when the upload outlasts the wait, and get_status reports it later', async () => {
+    let finish!: (r: UploadResult) => void;
+    const runUpload = vi.fn(() => new Promise<UploadResult>((resolve) => { finish = resolve; }));
+    let last: LastUpload | undefined;
+    const client = await connectClient(
+      makeDeps({ runUpload, uploadResponseWaitMs: 20, getLastUpload: () => last })
+    );
+
+    const answer = await callTool(client, 'upload_firmware', { environment: 'esp32dev' });
+    expect(answer).toMatchObject({ status: 'running' });
+    expect(answer.message).toMatch(/get_status/);
+
+    const result: UploadResult = { success: true, exitCode: 0, durationMs: 60_000, outputTail: 'SUCCESS' };
+    last = { label: 'pio upload (esp32dev)', finishedAt: '2026-12-21T13:00:00.000Z', result };
+    finish(result);
+    const status = await callTool(client, 'get_status');
+    expect(status.lastUpload).toEqual(last);
+  });
+
+  it('upload_firmware does not leave a late failure unhandled', async () => {
+    let fail!: (e: Error) => void;
+    const runUpload = vi.fn(() => new Promise<UploadResult>((_resolve, reject) => { fail = reject; }));
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const client = await connectClient(makeDeps({ runUpload, uploadResponseWaitMs: 10 }));
+      expect(await callTool(client, 'upload_firmware')).toMatchObject({ status: 'running' });
+      fail(new Error('port vanished'));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
+
+  it('upload_firmware still reports a quick failure as an error', async () => {
+    const runUpload = vi.fn(async () => { throw new Error('Unknown PlatformIO environment'); });
+    const client = await connectClient(makeDeps({ runUpload }));
+    await expect(callTool(client, 'upload_firmware', { environment: 'x' })).rejects.toThrow(/Unknown PlatformIO/);
   });
 
   it('upload_firmware forwards a prebuilt firmware path', async () => {
@@ -700,7 +751,7 @@ describe('MCP tools', () => {
       firmwarePath: 'build_output/firmware/test.factory.bin',
     });
     expect(result).toEqual(uploadResult);
-    expect(runUpload).toHaveBeenCalledWith(undefined, 'build_output/firmware/test.factory.bin');
+    expect(runUpload).toHaveBeenCalledWith(undefined, 'build_output/firmware/test.factory.bin', undefined);
   });
 
   it('every tool carries a description and the expected safety annotations', async () => {
